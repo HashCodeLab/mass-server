@@ -38,8 +38,15 @@ State comes from two paths:
   next successful poll (at the earliest 30 seconds later, so a speaker that keeps closing it is not
   hammered).
 - **Polling.** `poll()` reads now playing, volume and zone: every 30 seconds while notifications
-  arrive, every 10 seconds otherwise. A failing poll marks the speaker unavailable, a successful
-  one makes it available again. mDNS removals are ignored for that reason.
+  arrive, every 10 seconds otherwise. The check runs as a task of its own, so a speaker that went
+  away does not hold up the polling of the other players, and it has an overall timeout. The
+  library waits for an answer forever by default, so the client gets its own connection manager
+  with a read timeout and a single retry: a speaker whose power was cut while a connection was
+  open is noticed within about a minute. A failing check marks the speaker unavailable.
+- **Coming back.** An unavailable speaker is not polled often: it announces itself over mDNS when
+  it is back, and that announcement checks it right away. A check every 5 minutes only catches an
+  announcement zeroconf does not report (its records still in the cache). mDNS removals are
+  ignored, the checks tell whether the speaker can be reached.
 
 ## Playback
 
@@ -86,3 +93,14 @@ What the speaker offers is offered as player options: network name, bass (tone c
 soundbars, else the bass level), treble, center and rear surround levels, balance (stereo pairs),
 the video sync audio delay and the HDMI CEC mode. The audio DSP modes are the sound modes. Bluetooth
 pairing and forgetting the paired devices are action buttons in the player settings.
+
+## Automatic HDMI CEC
+
+On a speaker with HDMI CEC control (the home theater speakers) the player settings offer to switch
+HDMI CEC automatically (`auto_hdmi_cec`, off by default), so a connected TV does not power on with
+the speaker. When enabled, CEC is switched off right before the speaker powers on, before Music
+Assistant hands it a stream and before a source other than the TV is selected; the mode it had is
+kept in the protocol config (`auto_hdmi_cec_restore_mode`). Before the TV or an HDMI input is
+selected, that mode is restored (`CEC_MODE_ON` when none is known). A switch to the TV on the
+speaker itself (remote, TV) restores it right after the speaker reports it. Failing to switch CEC
+is logged and does not stop the command.

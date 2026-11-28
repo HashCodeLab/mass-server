@@ -9,6 +9,7 @@ from music_assistant_models.enums import MediaType
 from music_assistant.providers.bose_soundtouch_custom.const import DEFAULT_PRESET_MEDIA_TYPE
 from music_assistant.providers.bose_soundtouch_custom.helpers import (
     device_id_from_mdns,
+    is_tv_source,
     mac_address_from_device_id,
     normalize_device_id,
     preset_media_key,
@@ -58,3 +59,12 @@ def test_supported_services_are_matched_by_path() -> None:
     assert supports_uri(device, "speaker")
     assert not supports_uri(device, "enterBluetoothPairing")
     assert not supports_uri(MagicMock(SupportedUris=None), "speaker")
+
+
+def test_tv_sources_are_the_tv_and_the_hdmi_inputs() -> None:
+    """The TV input and the HDMI inputs are the TV, the other sources are not."""
+    assert is_tv_source("PRODUCT:TV")
+    assert is_tv_source("PRODUCT:HDMI_3")
+    assert not is_tv_source("PRODUCT:OPTICAL1")
+    assert not is_tv_source("BLUETOOTH")
+    assert not is_tv_source("AUX:AUX")

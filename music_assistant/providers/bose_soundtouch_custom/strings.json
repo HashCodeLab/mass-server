@@ -5,7 +5,8 @@
   "config_categories": {
     "preset_search": "Find content for a preset",
     "presets": "Presets",
-    "bluetooth": "Bluetooth"
+    "bluetooth": "Bluetooth",
+    "hdmi": "HDMI"
   },
   "config_entries": {
     "app_key": {
@@ -66,6 +67,13 @@
     "bluetooth_clear_paired": {
       "label": "Forget paired Bluetooth devices",
       "description": "Removes all Bluetooth devices the speaker is paired with."
+    },
+    "auto_hdmi_cec": {
+      "label": "Switch HDMI CEC automatically",
+      "description": "Switches HDMI CEC off before music plays or the speaker powers on, so a connected TV does not power on with it. Selecting the TV or an HDMI input switches HDMI CEC on again first (also when it is selected on the speaker itself)."
+    },
+    "auto_hdmi_cec_restore_mode": {
+      "label": "HDMI CEC mode to restore"
     }
   },
   "config_actions": {

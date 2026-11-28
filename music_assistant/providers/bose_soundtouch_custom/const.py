@@ -12,12 +12,21 @@ PROTOCOL_ID_PREFIX = "bose_soundtouch_custom_"
 MDNS_SERVICE_TYPE = "_soundtouch._tcp.local."
 WEBAPI_PORT = 8090
 CONNECT_TIMEOUT = 10
+# the library waits for an answer forever by default: a speaker that lost its power while a
+# connection was open would never be noticed
+READ_TIMEOUT = 10
+HTTP_RETRIES = 1
+# upper bound for a whole check of the speaker (several requests)
+CHECK_TIMEOUT = 30
 WEBSOCKET_PING_INTERVAL = 60
 # seconds to wait before an mDNS announcement is acted upon, to coalesce bursts
 DISCOVERY_DEBOUNCE = 2
 
 POLL_INTERVAL_CONNECTED = 30
 POLL_INTERVAL_DISCONNECTED = 10
+# a speaker that can not be reached announces itself over mDNS when it is back; this slow check
+# only catches an announcement that zeroconf does not report (records still in its cache)
+POLL_INTERVAL_UNAVAILABLE = 300
 
 # seconds during which a reported other source does not end the playback Music Assistant started:
 # the speaker keeps reporting its previous source for a moment after a stream was handed to it
@@ -56,6 +65,17 @@ DEFAULT_PRESET_MEDIA_TYPE = MediaType.PLAYLIST
 # values of the preset that is written to the speaker for a Music Assistant mapping
 DEVICE_PRESET_SOURCE = "DEFAULT"
 DEVICE_PRESET_TYPE = "uri"
+
+# switching HDMI CEC off for music and on again for the TV
+CONF_AUTO_HDMI_CEC = "auto_hdmi_cec"
+# the CEC mode the speaker had before it was switched off for music
+CONF_AUTO_HDMI_CEC_RESTORE_MODE = "auto_hdmi_cec_restore_mode"
+CATEGORY_HDMI = "hdmi"
+CEC_MODE_OFF = "CEC_MODE_OFF"
+CEC_MODE_ON = "CEC_MODE_ON"
+# the accounts of the PRODUCT source that are the TV: its own input (ARC) and the HDMI inputs
+TV_SOURCE_ACCOUNT = "TV"
+TV_SOURCE_ACCOUNT_PREFIX = "HDMI"
 
 # config actions
 ACTION_PRESET_SEARCH = "preset_search"

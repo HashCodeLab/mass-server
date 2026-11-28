@@ -15,9 +15,13 @@ from music_assistant_models.errors import PlayerCommandFailed
 
 from music_assistant.models.player import Player, PlayerMedia
 from music_assistant.providers.bose_soundtouch_custom.const import (
+    HTTP_RETRIES,
     MA_PLAYBACK_GRACE_PERIOD,
+    POLL_INTERVAL_UNAVAILABLE,
     PROTOCOL_ID_PREFIX,
+    READ_TIMEOUT,
 )
+from music_assistant.providers.bose_soundtouch_custom.helpers import create_http_manager
 from music_assistant.providers.bose_soundtouch_custom.player import BoseSoundTouchCustomPlayer
 from tests.common import MockProvider, mock_player_mass
 
@@ -346,3 +350,139 @@ def test_events_of_a_stopped_websocket_are_ignored() -> None:
 
     protocol._handle_websocket_event(protocol._websocket_generation, "volumeUpdated", event)
     assert protocol.volume_level == 70
+
+
+def _enable_auto_hdmi_cec(
+    protocol: BoseSoundTouchCustomPlayer, current_mode: str, restore_mode: str = ""
+) -> MagicMock:
+    """Enable the automatic HDMI CEC switching on a speaker whose CEC is in the given mode."""
+    protocol._capabilities.IsProductCecHdmiControlCapable = True
+    values = {"auto_hdmi_cec": True, "auto_hdmi_cec_restore_mode": restore_mode}
+    protocol.get_config_value = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda key, default=None: values.get(key, default)
+    )
+    client = cast("MagicMock", protocol._client)
+    client.GetProductCecHdmiControl.return_value = MagicMock(CecMode=current_mode)
+    client.GetNowPlayingStatus.return_value = _now_playing("BLUETOOTH")
+    return client
+
+
+def _called_methods(client: MagicMock) -> list[str]:
+    """Return the names of the library methods called on the client, in order."""
+    return [str(method_call[0]) for method_call in client.mock_calls if method_call[0]]
+
+
+async def test_hdmi_cec_is_switched_off_before_the_speaker_powers_on() -> None:
+    """Powering on for music switches CEC off first and remembers the mode it had."""
+    _, protocol, _ = _make_player()
+    client = _enable_auto_hdmi_cec(protocol, "CEC_MODE_ALTERNATE")
+
+    await protocol.power(True)
+
+    methods = _called_methods(client)
+    assert methods.index("SetProductCecHdmiControl") < methods.index("PowerOn")
+    assert client.SetProductCecHdmiControl.call_args.args[0].CecMode == "CEC_MODE_OFF"
+    cast("MagicMock", protocol.mass.config.set_protocol_value).assert_called_with(
+        protocol.protocol_id, "auto_hdmi_cec_restore_mode", "CEC_MODE_ALTERNATE"
+    )
+
+
+async def test_hdmi_cec_is_switched_off_before_music_plays() -> None:
+    """A Music Assistant stream or a music source switches CEC off first."""
+    _, protocol, _ = _make_player()
+    client = _enable_auto_hdmi_cec(protocol, "CEC_MODE_ON")
+    protocol.mass.streams.resolve_stream_url = AsyncMock(  # type: ignore[method-assign]
+        return_value="http://ma/stream.mp3"
+    )
+
+    await protocol.play_media(PlayerMedia(uri="library://track/1"))
+    methods = _called_methods(client)
+    assert methods.index("SetProductCecHdmiControl") < methods.index("PlayUrlDlna")
+
+    client.reset_mock()
+    client.GetNowPlayingStatus.return_value = _now_playing("BLUETOOTH")
+    await protocol.select_source("BLUETOOTH")
+    methods = _called_methods(client)
+    assert methods.index("SetProductCecHdmiControl") < methods.index("SelectSource")
+
+
+async def test_hdmi_cec_is_restored_before_the_tv_is_selected() -> None:
+    """Selecting the TV (or an HDMI input) switches CEC on again first, in its former mode."""
+    _, protocol, _ = _make_player()
+    client = _enable_auto_hdmi_cec(protocol, "CEC_MODE_OFF", restore_mode="CEC_MODE_ALTERNATE")
+
+    await protocol.select_source("PRODUCT:TV")
+
+    methods = _called_methods(client)
+    assert methods.index("SetProductCecHdmiControl") < methods.index("SelectSource")
+    assert client.SetProductCecHdmiControl.call_args.args[0].CecMode == "CEC_MODE_ALTERNATE"
+
+
+async def test_hdmi_cec_is_left_alone_when_not_enabled() -> None:
+    """Without the setting, CEC is never touched."""
+    _, protocol, _ = _make_player()
+    client = _enable_auto_hdmi_cec(protocol, "CEC_MODE_ON")
+    protocol.get_config_value = MagicMock(return_value=False)  # type: ignore[method-assign]
+
+    await protocol.power(True)
+
+    client.GetProductCecHdmiControl.assert_not_called()
+    client.SetProductCecHdmiControl.assert_not_called()
+
+
+async def test_hdmi_cec_setting_is_offered_only_with_cec_support() -> None:
+    """The setting is only part of the config of a speaker with HDMI CEC control."""
+    _, protocol, _ = _make_player()
+    protocol._capabilities.IsProductCecHdmiControlCapable = False
+    assert "auto_hdmi_cec" not in {entry.key for entry in await protocol.get_config_entries()}
+
+    protocol._capabilities.IsProductCecHdmiControlCapable = True
+    assert "auto_hdmi_cec" in {entry.key for entry in await protocol.get_config_entries()}
+
+
+def _is_available(protocol: BoseSoundTouchCustomPlayer) -> bool:
+    """Return whether the speaker reads available (read anew on every call)."""
+    return protocol.available
+
+
+async def test_unreachable_speaker_is_unavailable_and_polled_rarely() -> None:
+    """A speaker that does not answer reads unavailable and is then only checked rarely."""
+    _, protocol, _ = _make_player()
+    client = cast("MagicMock", protocol._client)
+    client.GetNowPlayingStatus.side_effect = OSError("No route to host")
+
+    await protocol.check_reachable()
+
+    assert not _is_available(protocol)
+    assert protocol.poll_interval == POLL_INTERVAL_UNAVAILABLE
+
+    client.GetNowPlayingStatus.side_effect = None
+    client.GetNowPlayingStatus.return_value = _now_playing("BLUETOOTH")
+    client.GetVolume.return_value = MagicMock(Actual=20, IsMuted=False)
+    client.GetZoneStatus.return_value = Zone(root=fromstring("<zone />"))
+    await protocol.check_reachable()
+
+    assert _is_available(protocol)
+    assert protocol.poll_interval < POLL_INTERVAL_UNAVAILABLE
+
+
+async def test_hanging_speaker_is_unavailable_after_the_check_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request that never returns does not keep the speaker available."""
+    monkeypatch.setattr(
+        "music_assistant.providers.bose_soundtouch_custom.player.CHECK_TIMEOUT", 0.05
+    )
+    _, protocol, _ = _make_player()
+    cast("MagicMock", protocol._client).GetNowPlayingStatus.side_effect = lambda: time.sleep(0.5)
+
+    await protocol.check_reachable()
+
+    assert not _is_available(protocol)
+
+
+def test_requests_to_the_speaker_time_out() -> None:
+    """The HTTP requests of the library wait for an answer for a limited time only."""
+    manager = create_http_manager()
+    assert manager.connection_pool_kw["timeout"].read_timeout == READ_TIMEOUT
+    assert manager.connection_pool_kw["retries"].total == HTTP_RETRIES

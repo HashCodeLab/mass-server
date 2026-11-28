@@ -9,13 +9,20 @@ from bosesoundtouchapi import SoundTouchError
 from music_assistant_models.config_entries import ConfigValueOption
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import MusicAssistantError
+from urllib3 import PoolManager, Retry, Timeout
 from urllib3.exceptions import HTTPError
 
 from .const import (
+    CONNECT_TIMEOUT,
     DEFAULT_PRESET_MEDIA_TYPE,
+    HTTP_RETRIES,
     PRESET_SEARCH_LIMIT,
     PRESET_SEARCH_TIMEOUT,
     PRESET_SEARCHABLE_MEDIA_TYPES,
+    READ_TIMEOUT,
+    SOURCE_PRODUCT,
+    TV_SOURCE_ACCOUNT,
+    TV_SOURCE_ACCOUNT_PREFIX,
 )
 
 if TYPE_CHECKING:
@@ -28,6 +35,8 @@ if TYPE_CHECKING:
 # errors the (synchronous) bosesoundtouchapi library raises when a speaker can not be reached
 # or rejects a request
 SOUNDTOUCH_ERRORS: tuple[type[Exception], ...] = (SoundTouchError, HTTPError, OSError)
+# the above, or a check of the speaker that took too long
+UNREACHABLE_ERRORS: tuple[type[Exception], ...] = (*SOUNDTOUCH_ERRORS, TimeoutError)
 # the above, or a failure of Music Assistant itself (an item that is not found, ...)
 SOUNDTOUCH_OR_MA_ERRORS: tuple[type[Exception], ...] = (*SOUNDTOUCH_ERRORS, MusicAssistantError)
 # the above, or a notification of the speaker that does not hold what it should
@@ -37,6 +46,17 @@ NOTIFICATION_ERRORS: tuple[type[Exception], ...] = (
     TypeError,
     AttributeError,
 )
+
+
+def create_http_manager() -> PoolManager:
+    """Return the HTTP connection manager for the requests of the library to a speaker."""
+    return PoolManager(
+        headers={"User-Agent": "BoseSoundTouchApi/1.0.0"},
+        timeout=Timeout(connect=CONNECT_TIMEOUT, read=READ_TIMEOUT),
+        retries=Retry(total=HTTP_RETRIES, redirect=False),
+        num_pools=10,
+        maxsize=5,
+    )
 
 
 def device_id_from_mdns(info: AsyncServiceInfo) -> str | None:
@@ -93,6 +113,18 @@ def split_source_id(player_source_id: str) -> tuple[str, str | None]:
     """
     source, _, account = player_source_id.partition(":")
     return source, account or None
+
+
+def is_tv_source(player_source_id: str) -> bool:
+    """
+    Return whether a source of the speaker is the TV: its TV input or one of its HDMI inputs.
+
+    :param player_source_id: The id of the source in the source list of the player.
+    """
+    source, account = split_source_id(player_source_id)
+    if source != SOURCE_PRODUCT or not account:
+        return False
+    return account == TV_SOURCE_ACCOUNT or account.startswith(TV_SOURCE_ACCOUNT_PREFIX)
 
 
 def supports_uri(device: SoundTouchDevice, uri_path: str) -> bool:

@@ -72,9 +72,15 @@ from .const import (
     AUDIO_DELAY_MIN,
     AUDIO_DELAY_STEP,
     CATEGORY_BLUETOOTH,
+    CATEGORY_HDMI,
     CATEGORY_PRESET_SEARCH,
     CATEGORY_PRESETS,
+    CEC_MODE_OFF,
+    CEC_MODE_ON,
+    CHECK_TIMEOUT,
     CONF_APP_KEY,
+    CONF_AUTO_HDMI_CEC,
+    CONF_AUTO_HDMI_CEC_RESTORE_MODE,
     CONF_PRESET_SEARCH_MEDIA_TYPE,
     CONF_PRESET_SEARCH_QUERY,
     CONF_PRESET_SEARCH_RESULT,
@@ -90,6 +96,7 @@ from .const import (
     PLAY_STATE_PLAYING,
     POLL_INTERVAL_CONNECTED,
     POLL_INTERVAL_DISCONNECTED,
+    POLL_INTERVAL_UNAVAILABLE,
     PRESET_IDS,
     PRESET_SEARCHABLE_MEDIA_TYPES,
     PROTOCOL_ID_PREFIX,
@@ -108,6 +115,9 @@ from .helpers import (
     NOTIFICATION_ERRORS,
     SOUNDTOUCH_ERRORS,
     SOUNDTOUCH_OR_MA_ERRORS,
+    UNREACHABLE_ERRORS,
+    create_http_manager,
+    is_tv_source,
     mac_address_from_device_id,
     normalize_device_id,
     preset_media_key,
@@ -170,7 +180,7 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
         """
         super().__init__(provider, protocol_id)
         self._device = device
-        self._client = SoundTouchClient(device)
+        self._client = SoundTouchClient(device, manager=create_http_manager())
         self._capabilities: Any = None
         app_key = provider.get_config_value(CONF_APP_KEY)
         self._app_key = str(app_key) if app_key else None
@@ -210,6 +220,9 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
     @property
     def poll_interval(self) -> int:
         """Return the interval in seconds to poll the speaker."""
+        if not self._attr_available:
+            # it announces itself over mDNS when it is back
+            return POLL_INTERVAL_UNAVAILABLE
         if self._websocket_connected:
             return POLL_INTERVAL_CONNECTED
         return POLL_INTERVAL_DISCONNECTED
@@ -257,13 +270,17 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
     async def on_power_restored(self) -> None:
         """Connect to the speaker again once its power is back."""
         self._stop_websocket()
-        await self.poll()
+        await self.check_reachable()
 
     async def poll(self) -> None:
-        """Poll the speaker; also tells whether it can still be reached."""
+        """Check the speaker in the background, so a speaker that went away holds up no player."""
+        self.mass.create_task(self.check_reachable, task_id=f"{self.protocol_id}_check")
+
+    async def check_reachable(self) -> None:
+        """Refresh the state of the speaker, which also tells whether it can be reached."""
         try:
-            await self._refresh_state()
-        except SOUNDTOUCH_ERRORS as err:
+            await asyncio.wait_for(self._refresh_state(), CHECK_TIMEOUT)
+        except UNREACHABLE_ERRORS as err:
             if self._attr_available:
                 self.logger.info("%s can not be reached: %s", self.display_name, err)
                 self._attr_available = False
@@ -288,6 +305,7 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
     async def power(self, powered: bool) -> None:
         """Handle POWER command on the speaker."""
         if powered:
+            await self._prepare_hdmi_cec(music=True)
             await self._command(self._client.PowerOn)
         else:
             await self._command(self._client.PowerOff)
@@ -371,6 +389,7 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
                 translation_owner=self.translation_owner,
                 translation_args=[self.display_name],
             )
+        await self._prepare_hdmi_cec(music=True)
         self._ma_media = media
         self._ma_media_started = time.time()
         try:
@@ -418,6 +437,7 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
     async def select_source(self, source: str) -> None:
         """Handle SELECT SOURCE command on the speaker."""
         source_name, source_account = split_source_id(source)
+        await self._prepare_hdmi_cec(music=not is_tv_source(source))
         await self._command(self._client.SelectSource, source_name, source_account)
         self._ma_media = None
         await self._refresh_now_playing()
@@ -535,6 +555,26 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
             *self._preset_search_config_entries(),
             *self._preset_config_entries(),
         ]
+        if self._supports_hdmi_cec:
+            entries.extend(
+                (
+                    ConfigEntry(
+                        key=CONF_AUTO_HDMI_CEC,
+                        type=ConfigEntryType.BOOLEAN,
+                        required=False,
+                        default_value=False,
+                        category=CATEGORY_HDMI,
+                    ),
+                    ConfigEntry(
+                        key=CONF_AUTO_HDMI_CEC_RESTORE_MODE,
+                        type=ConfigEntryType.STRING,
+                        required=False,
+                        default_value="",
+                        hidden=True,
+                        category=CATEGORY_HDMI,
+                    ),
+                )
+            )
         if supports_uri(self._device, SoundTouchNodes.enterBluetoothPairing.Path):
             entries.append(
                 ConfigEntry(
@@ -602,6 +642,47 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
     def _has_tone_controls(self) -> bool:
         """Return whether the speaker has bass and treble controls (the soundbars)."""
         return bool(self._capabilities and self._capabilities.IsAudioProductToneControlsCapable)
+
+    @property
+    def _supports_hdmi_cec(self) -> bool:
+        """Return whether the speaker has HDMI CEC control (the home theater speakers)."""
+        return bool(self._capabilities and self._capabilities.IsProductCecHdmiControlCapable)
+
+    @property
+    def _auto_hdmi_cec(self) -> bool:
+        """Return whether HDMI CEC is switched off for music and on again for the TV."""
+        return self._supports_hdmi_cec and bool(self.get_config_value(CONF_AUTO_HDMI_CEC, False))
+
+    async def _prepare_hdmi_cec(self, music: bool) -> None:
+        """
+        Switch HDMI CEC off before music plays, or on again before the TV plays, when enabled.
+
+        Switching off keeps a connected TV from powering on with the speaker. A failure is
+        logged and does not stop what the user asked for.
+
+        :param music: True before music plays (or the speaker powers on), False before the TV.
+        """
+        if not self._auto_hdmi_cec:
+            return
+        try:
+            control = await self._run(self._client.GetProductCecHdmiControl)
+            current_mode = str(control.CecMode or "")
+            if music and current_mode and current_mode != CEC_MODE_OFF:
+                self._set_config_value(CONF_AUTO_HDMI_CEC_RESTORE_MODE, current_mode)
+                new_mode = CEC_MODE_OFF
+            elif not music and current_mode == CEC_MODE_OFF:
+                restore_mode = self.get_config_value(CONF_AUTO_HDMI_CEC_RESTORE_MODE)
+                new_mode = str(restore_mode) if restore_mode else CEC_MODE_ON
+            else:
+                return
+            new_control = ProductCecHdmiControl()
+            new_control.CecMode = new_mode
+            self.logger.debug("Setting HDMI CEC of %s to %s", self.display_name, new_mode)
+            await self._run(self._client.SetProductCecHdmiControl, new_control)
+        except SOUNDTOUCH_ERRORS as err:
+            self.logger.warning("Failed to switch HDMI CEC of %s: %s", self.display_name, err)
+            return
+        self._schedule_refresh("options", self._refresh_options)
 
     def _set_static_attributes(self) -> None:
         """Set the values that do not change while the speaker is connected."""
@@ -903,6 +984,14 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
         active_source = (
             source_id(str(source), status.SourceAccount) if source != SOURCE_INVALID else None
         )
+        if (
+            active_source
+            and active_source != self._attr_active_source
+            and is_tv_source(active_source)
+            and self._auto_hdmi_cec
+        ):
+            # switched to the TV on the speaker itself (remote, app): CEC on again afterwards
+            self.mass.create_task(self._prepare_hdmi_cec(music=False))
         self._attr_active_source = active_source
         self._attr_current_media = _media_from_now_playing(status, str(source), active_source)
         self._rebuild_source_list()
@@ -1222,7 +1311,7 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
         # do not reopen a channel that fails right away in a tight loop
         self._websocket_retry_after = time.time() + POLL_INTERVAL_CONNECTED
         # find out right away whether the speaker went away or only its notification channel
-        self.mass.create_task(self.poll, task_id=f"{self.protocol_id}_poll")
+        self.mass.create_task(self.check_reachable, task_id=f"{self.protocol_id}_check")
 
 
 def _close_websocket(websocket: SoundTouchWebSocket) -> None:

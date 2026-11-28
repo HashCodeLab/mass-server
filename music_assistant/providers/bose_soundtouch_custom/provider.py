@@ -25,6 +25,7 @@ from .const import (
 from .helpers import (
     SOUNDTOUCH_ERRORS,
     SOUNDTOUCH_OR_MA_ERRORS,
+    create_http_manager,
     device_id_from_mdns,
     normalize_device_id,
 )
@@ -84,7 +85,8 @@ class BoseSoundTouchCustomProvider(PlayerProvider):
             existing = cast("BoseSoundTouchCustomPlayer", protocol)
         if existing is not None and existing.ip_address == ip_address:
             if not existing.available:
-                await existing.poll()
+                # back online: the speaker is not checked often while it is away
+                await existing.check_reachable()
             return
         if device_id and not self.mass.players.wants_protocol(f"{PROTOCOL_ID_PREFIX}{device_id}"):
             return
@@ -128,7 +130,7 @@ class BoseSoundTouchCustomProvider(PlayerProvider):
         """Connect to the speaker at the given address and register its protocol object."""
         try:
             device = await asyncio.to_thread(
-                SoundTouchDevice, ip_address, CONNECT_TIMEOUT, None, port
+                SoundTouchDevice, ip_address, CONNECT_TIMEOUT, create_http_manager(), port
             )
         except SOUNDTOUCH_ERRORS as err:
             self.logger.debug("No SoundTouch speaker reachable at %s: %s", ip_address, err)
