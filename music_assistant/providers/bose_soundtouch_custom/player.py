@@ -67,6 +67,7 @@ from .const import (
     ACTION_BLUETOOTH_PAIRING,
     ACTION_PRESET_ASSIGN,
     ACTION_PRESET_SEARCH,
+    APP_STARTED_SOURCES,
     AUDIO_DELAY_MAX,
     AUDIO_DELAY_MIN,
     AUDIO_DELAY_STEP,
@@ -97,8 +98,8 @@ from .const import (
     SHUFFLE_ON,
     SOURCE_INVALID,
     SOURCE_NOTIFICATION,
+    SOURCE_PRODUCT,
     SOURCE_STANDBY,
-    SOURCE_STATUS_READY,
     SOURCE_UPNP,
     WEBSOCKET_PING_INTERVAL,
     PlayerOptionKey,
@@ -911,15 +912,20 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
         status = self._now_playing
         sources: list[PlayerSource] = []
         for item in self._source_items:
-            if item.Source in NON_SELECTABLE_SOURCES or item.Status != SOURCE_STATUS_READY:
+            # every source the speaker lists, whatever its status: the inputs of a home theater
+            # speaker report UNAVAILABLE while nothing is connected, yet can be selected
+            if item.Source in NON_SELECTABLE_SOURCES:
                 continue
             item_id = source_id(str(item.Source), item.SourceAccount)
             is_input = item.Source in INPUT_SOURCES
+            if item.Source == SOURCE_PRODUCT and item.SourceAccount:
+                name = str(item.SourceAccount).replace("_", " ")
+            else:
+                name = str(item.SourceTitle or item.FriendlyName or item.Source)
             player_source = PlayerSource(
                 id=item_id,
-                name=str(item.SourceTitle or item.FriendlyName or item.Source),
-                # services (Spotify, Deezer, ...) are started from their apps, not from here
-                passive=not item.IsLocal,
+                name=name,
+                passive=item.Source in APP_STARTED_SOURCES,
                 is_input=is_input,
                 can_play_pause=not is_input,
                 can_next_previous=not is_input,

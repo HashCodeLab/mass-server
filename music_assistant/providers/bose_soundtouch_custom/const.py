@@ -72,8 +72,17 @@ SOURCE_BLUETOOTH = "BLUETOOTH"
 # inputs of the speaker itself: AUX and the product's own (TV, HDMI)
 INPUT_SOURCES = ("AUX", "PRODUCT")
 # sources that are transports or states rather than something to select
-NON_SELECTABLE_SOURCES = (SOURCE_UPNP, SOURCE_NOTIFICATION, SOURCE_INVALID, SOURCE_STANDBY)
-SOURCE_STATUS_READY = "READY"
+NON_SELECTABLE_SOURCES = (
+    SOURCE_UPNP,
+    SOURCE_NOTIFICATION,
+    SOURCE_INVALID,
+    SOURCE_STANDBY,
+    "STORED_MUSIC_MEDIA_RENDERER",
+    "QPLAY",
+)
+# sources that an app starts on the speaker: shown while they play, not selectable
+APP_STARTED_SOURCES = ("SPOTIFY", "AIRPLAY", "ALEXA")
+SOURCE_PRODUCT = "PRODUCT"
 
 # play states the speaker reports
 PLAY_STATE_PLAYING = ("PLAY_STATE", "BUFFERING_STATE")

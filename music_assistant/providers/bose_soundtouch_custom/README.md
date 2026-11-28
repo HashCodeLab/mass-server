@@ -54,10 +54,13 @@ controller stops the speaker and restarts the stream at the position on resume.
 There is no enqueue on the DLNA renderer: enable flow mode in the player settings for gapless
 playback. The default playback quality is mp3, which the renderer plays most reliably.
 
-The sources of the speaker (`GetSourceList`, ready ones only) form the source list. Inputs (AUX,
-PRODUCT for TV/HDMI) and local sources (Bluetooth) can be selected; services (Spotify, ...) are
-passive and only show while they play. The active source carries what the speaker reports about
-seek, shuffle and repeat.
+Every source the speaker lists (`GetSourceList`) is in the source list, whatever its status: the
+inputs of a home theater speaker (HDMI, optical, ...) report `UNAVAILABLE` while nothing is
+connected, yet can be selected. Left out are only the transports (UPnP, which is how Music
+Assistant itself plays, the stored music renderer, QPlay and notifications). Sources an app starts
+on the speaker (Spotify, AirPlay, Alexa) are passive and only show while they play. The inputs
+(AUX, PRODUCT) are marked as inputs and named after their account (HDMI 1, TV, ...). The active
+source carries what the speaker reports about seek, shuffle and repeat.
 
 Announcements use the notification API (`PlayUrl`) when a developer app key is configured and the
 speaker offers it; the speaker pauses what plays and resumes it afterwards.

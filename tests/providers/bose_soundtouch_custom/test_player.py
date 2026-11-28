@@ -142,7 +142,7 @@ def test_standby_powers_the_player_off() -> None:
 
 
 def test_sources_of_the_speaker_form_the_source_list() -> None:
-    """Ready sources are listed, inputs are marked, services are passive, transports left out."""
+    """Every source is listed whatever its status; app sources are passive, transports left out."""
     _, protocol, _ = _make_player()
     protocol._source_items = SourceList(
         root=fromstring(
@@ -151,23 +151,39 @@ def test_sources_of_the_speaker_form_the_source_list() -> None:
             "AUX IN</sourceItem>"
             '<sourceItem source="PRODUCT" sourceAccount="TV" status="READY" isLocal="true">'
             "TV</sourceItem>"
-            '<sourceItem source="BLUETOOTH" status="READY" isLocal="true">Bluetooth</sourceItem>'
+            '<sourceItem source="PRODUCT" sourceAccount="HDMI_1" status="UNAVAILABLE"'
+            ' isLocal="true">HDMI_1</sourceItem>'
+            '<sourceItem source="BLUETOOTH" status="UNAVAILABLE" isLocal="true" />'
             '<sourceItem source="SPOTIFY" sourceAccount="user1" status="READY" isLocal="false">'
             "user1</sourceItem>"
+            '<sourceItem source="STORED_MUSIC" sourceAccount="nas/0" status="UNAVAILABLE"'
+            ' isLocal="false">my-nas</sourceItem>'
             '<sourceItem source="UPNP" sourceAccount="UPnPUserName" status="READY"'
             ' isLocal="false">UPnPUserName</sourceItem>'
-            '<sourceItem source="DEEZER" status="UNAVAILABLE" isLocal="false" />'
+            '<sourceItem source="QPLAY" sourceAccount="QPlay1UserName" status="UNAVAILABLE"'
+            ' isLocal="true">QPlay1UserName</sourceItem>'
+            '<sourceItem source="NOTIFICATION" status="UNAVAILABLE" isLocal="false" />'
             "</sources>"
         )
     ).SourceItems
     protocol._rebuild_source_list()
 
     sources = {source.id: source for source in protocol.source_list}
-    assert set(sources) == {"AUX:AUX", "PRODUCT:TV", "BLUETOOTH", "SPOTIFY:user1"}
+    assert set(sources) == {
+        "AUX:AUX",
+        "PRODUCT:TV",
+        "PRODUCT:HDMI_1",
+        "BLUETOOTH",
+        "SPOTIFY:user1",
+        "STORED_MUSIC:nas/0",
+    }
+    assert sources["PRODUCT:HDMI_1"].name == "HDMI 1"
+    assert sources["PRODUCT:HDMI_1"].is_input
+    assert not sources["PRODUCT:HDMI_1"].passive
     assert sources["AUX:AUX"].is_input
-    assert sources["PRODUCT:TV"].is_input
     assert not sources["BLUETOOTH"].is_input
     assert not sources["BLUETOOTH"].passive
+    assert not sources["STORED_MUSIC:nas/0"].passive
     assert sources["SPOTIFY:user1"].passive
 
 
