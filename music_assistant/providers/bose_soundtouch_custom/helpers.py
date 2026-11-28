@@ -1,155 +1,184 @@
-"""Helpers for the Bose SoundTouch Player Provider."""
+"""Helpers for the Bose SoundTouch (Custom) player provider."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
-from bosesoundtouchapi.models.productcechdmimodes import ProductCecHdmiModes
+from bosesoundtouchapi import SoundTouchError
 from music_assistant_models.config_entries import ConfigValueOption
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import MusicAssistantError
+from urllib3.exceptions import HTTPError
 
-from music_assistant import MusicAssistant
+from .const import (
+    DEFAULT_PRESET_MEDIA_TYPE,
+    PRESET_SEARCH_LIMIT,
+    PRESET_SEARCH_TIMEOUT,
+    PRESET_SEARCHABLE_MEDIA_TYPES,
+)
 
 if TYPE_CHECKING:
+    from bosesoundtouchapi import SoundTouchDevice
     from music_assistant_models.media_items import SearchResults
     from zeroconf.asyncio import AsyncServiceInfo
 
-PRESET_IDS = range(1, 7)
-SEARCH_RESULT_LIMIT = 25
-SEARCH_TIMEOUT = 10
+    from music_assistant.mass import MusicAssistant
 
-SEARCHABLE_MEDIA_TYPES = (
-    MediaType.ARTIST,
-    MediaType.ALBUM,
-    MediaType.TRACK,
-    MediaType.PLAYLIST,
-    MediaType.RADIO,
+# errors the (synchronous) bosesoundtouchapi library raises when a speaker can not be reached
+# or rejects a request
+SOUNDTOUCH_ERRORS: tuple[type[Exception], ...] = (SoundTouchError, HTTPError, OSError)
+# the above, or a failure of Music Assistant itself (an item that is not found, ...)
+SOUNDTOUCH_OR_MA_ERRORS: tuple[type[Exception], ...] = (*SOUNDTOUCH_ERRORS, MusicAssistantError)
+# the above, or a notification of the speaker that does not hold what it should
+NOTIFICATION_ERRORS: tuple[type[Exception], ...] = (
+    *SOUNDTOUCH_ERRORS,
+    ValueError,
+    TypeError,
+    AttributeError,
 )
 
-MEDIA_TYPE_OPTIONS = [
-    ConfigValueOption(title=mt.value.title(), value=mt.value) for mt in SEARCHABLE_MEDIA_TYPES
-]
 
-
-def extract_player_id(info: AsyncServiceInfo) -> str | None:
+def device_id_from_mdns(info: AsyncServiceInfo) -> str | None:
     """
-    Fetch 'MAC' from info.decoded_properties and normalize it to a cleaned str.
+    Return the Bose device id a speaker announces over mDNS, None when it announces none.
 
-    Returns None if no valid ID is present.
+    :param info: The mDNS service info of the speaker.
     """
-    props: Mapping[str, str | None] = info.decoded_properties
-
-    mac_str: str | None = None
-
-    # Prefer the str key "MAC"
-    mac_value_str = props.get("MAC")
-    if isinstance(mac_value_str, str):
-        mac_str = mac_value_str.strip()
-
-    # Support bytes key b"MAC"
-    if mac_str is None:
-        props_any: Mapping[Any, Any] = cast("Mapping[Any, Any]", props)
-        mac_value_bytes = props_any.get(b"MAC")
-        if isinstance(mac_value_bytes, bytes):
-            mac_str = mac_value_bytes.decode("utf-8", errors="ignore").strip()
-
-    return mac_str or None
+    props: dict[Any, Any] = dict(info.decoded_properties)
+    value = props.get("MAC")
+    if value is None:
+        value = info.properties.get(b"MAC")
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="ignore")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return normalize_device_id(value)
 
 
-async def _build_media_options(
-    mass: MusicAssistant,
-    media_type: MediaType,
-    query: str,
-    selected_media: str | None,
-    refresh: bool,
-) -> list[ConfigValueOption]:
-    options: list[ConfigValueOption] = []
+def normalize_device_id(device_id: str) -> str:
+    """
+    Return a Bose device id in the form the speakers use themselves (12 upper case hex digits).
 
-    if refresh:
-        for item in await _search_media(mass, media_type, query):
-            if item.uri:
-                options.append(
-                    ConfigValueOption(
-                        title=f"{item.name} ({item.media_type.value})",
-                        value=item.uri,
-                    )
-                )
-
-    # Add selected media if not present
-    if selected_media and selected_media not in {o.value for o in options}:
-        options.append(ConfigValueOption(title=selected_media, value=selected_media))
-
-    return sorted(options, key=lambda o: (o.title or "").lower())
+    :param device_id: A device id or MAC address, with or without separators.
+    """
+    return device_id.replace(":", "").replace("-", "").strip().upper()
 
 
-async def _search_media(
-    mass: MusicAssistant,
-    media_type: MediaType,
-    query: str,
-) -> list[Any]:
-    if not query:
-        return []
+def mac_address_from_device_id(device_id: str) -> str:
+    """
+    Return the MAC address a Bose device id stands for, in colon notation.
 
+    :param device_id: The Bose device id (12 hex digits).
+    """
+    normalized = normalize_device_id(device_id)
+    return ":".join(normalized[index : index + 2] for index in range(0, len(normalized), 2))
+
+
+def source_id(source: str, source_account: str | None) -> str:
+    """
+    Return the id of a source in the source list of a player.
+
+    :param source: The SoundTouch source name (e.g. AUX, BLUETOOTH, PRODUCT).
+    :param source_account: The account of the source (e.g. TV or HDMI_1 for PRODUCT), if any.
+    """
+    return f"{source}:{source_account}" if source_account else source
+
+
+def split_source_id(player_source_id: str) -> tuple[str, str | None]:
+    """
+    Return the SoundTouch source name and account a source id of a player stands for.
+
+    :param player_source_id: The id of the source in the source list of the player.
+    """
+    source, _, account = player_source_id.partition(":")
+    return source, account or None
+
+
+def supports_uri(device: SoundTouchDevice, uri_path: str) -> bool:
+    """
+    Return whether the speaker offers the given WebAPI service.
+
+    :param device: The SoundTouch device.
+    :param uri_path: The path of the service (e.g. ``speaker``, ``balance``).
+    """
+    supported = device.SupportedUris or []
+    return any(str(getattr(uri, "Path", uri)) == uri_path for uri in supported)
+
+
+def preset_media_key(preset_id: int) -> str:
+    """
+    Return the config key holding the Music Assistant URI of a preset button.
+
+    :param preset_id: The number of the preset button (1-6).
+    """
+    return f"preset_{preset_id}_media"
+
+
+def preset_media_type(value: Any) -> MediaType:
+    """
+    Return the media type to search presets for, falling back to the default.
+
+    :param value: The stored config value.
+    """
     try:
-        result: SearchResults = await asyncio.wait_for(
+        media_type = MediaType(value)
+    except ValueError:
+        return DEFAULT_PRESET_MEDIA_TYPE
+    return media_type if media_type in PRESET_SEARCHABLE_MEDIA_TYPES else DEFAULT_PRESET_MEDIA_TYPE
+
+
+async def search_preset_media(
+    mass: MusicAssistant, media_type: MediaType, query: str
+) -> list[ConfigValueOption]:
+    """
+    Search Music Assistant for media to map to a preset button.
+
+    :param mass: The MusicAssistant instance.
+    :param media_type: The type of media to search for.
+    :param query: The search keywords.
+    """
+    if not query.strip():
+        return []
+    try:
+        result = await asyncio.wait_for(
             mass.music.search(
                 search_query=query,
                 media_types=[media_type],
-                limit=SEARCH_RESULT_LIMIT,
+                limit=PRESET_SEARCH_LIMIT,
                 library_only=False,
             ),
-            timeout=SEARCH_TIMEOUT,
+            timeout=PRESET_SEARCH_TIMEOUT,
         )
     except MusicAssistantError, TimeoutError:
         return []
+    options: dict[str, ConfigValueOption] = {}
+    for item in _items_of_type(result, media_type):
+        if item.uri and item.uri not in options:
+            options[item.uri] = ConfigValueOption(
+                title=f"{item.name} ({item.provider})", value=item.uri
+            )
+    return sorted(options.values(), key=lambda option: (option.title or "").lower())
 
+
+def _items_of_type(result: SearchResults, media_type: MediaType) -> list[Any]:
+    """Return the items of the given media type from a search result."""
     match media_type:
-        case MediaType.TRACK:
-            return list(result.tracks)
-        case MediaType.ALBUM:
-            return list(result.albums)
         case MediaType.ARTIST:
             return list(result.artists)
+        case MediaType.ALBUM:
+            return list(result.albums)
+        case MediaType.TRACK:
+            return list(result.tracks)
         case MediaType.PLAYLIST:
             return list(result.playlists)
         case MediaType.RADIO:
             return list(result.radio)
+        case MediaType.PODCAST:
+            return list(result.podcasts)
+        case MediaType.AUDIOBOOK:
+            return list(result.audiobooks)
+        case MediaType.GENRE:
+            return list(result.genres)
         case _:
             return []
-
-
-def _str(values: dict[str, Any], key: str, default: str = "") -> str:
-    val = values.get(key)
-    return val if isinstance(val, str) else default
-
-
-def _media_type_from_config(
-    values: dict[str, Any],
-    key: str,
-    default: MediaType = MediaType.PLAYLIST,
-) -> MediaType:
-    if not values:
-        return default
-    try:
-        raw = values.get(key, default.value)
-        mt = MediaType(raw)
-        return mt if mt in SEARCHABLE_MEDIA_TYPES else default
-    except ValueError:
-        return default
-
-
-def _get_hdmi_cec_modes_options() -> list[ConfigValueOption]:
-    options: list[ConfigValueOption] = []
-
-    for member in ProductCecHdmiModes:
-        options.append(
-            ConfigValueOption(
-                title=member.name.replace("_", " ").title(),
-                value=member.value,
-            )
-        )
-
-    return sorted(options, key=lambda o: (o.title or "").lower())

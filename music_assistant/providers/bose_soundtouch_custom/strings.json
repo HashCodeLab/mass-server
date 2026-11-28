@@ -1,0 +1,94 @@
+{
+  "manifest": {
+    "description": "Control Bose SoundTouch speakers with the bosesoundtouchapi library: playback, multiroom zones, presets, tone and sound settings, HDMI CEC and Bluetooth pairing."
+  },
+  "config_categories": {
+    "preset_search": "Find content for a preset",
+    "presets": "Presets",
+    "bluetooth": "Bluetooth"
+  },
+  "config_entries": {
+    "app_key": {
+      "label": "Bose SoundTouch app key",
+      "description": "Optional. A Bose SoundTouch developer app key enables native announcements over the notification API of the speaker (SoundTouch 10, SoundTouch 20/30 Series III): the current playback is paused and resumes afterwards. Leave empty to play announcements as regular media."
+    },
+    "preset_search_media_type": {
+      "label": "Media type",
+      "description": "Type of media to search for.",
+      "options": {
+        "playlist": "Playlist",
+        "album": "Album",
+        "artist": "Artist",
+        "track": "Track",
+        "radio": "Radio",
+        "podcast": "Podcast",
+        "audiobook": "Audiobook",
+        "genre": "Genre"
+      }
+    },
+    "preset_search_query": {
+      "label": "Search keywords",
+      "description": "Enter one or more keywords, then press Search."
+    },
+    "preset_do_search": {
+      "label": "Search"
+    },
+    "preset_search_result": {
+      "label": "Result"
+    },
+    "preset_search_target": {
+      "label": "Preset button",
+      "description": "The physical preset button that will play the selected result.",
+      "options": {
+        "1": "Preset 1",
+        "2": "Preset 2",
+        "3": "Preset 3",
+        "4": "Preset 4",
+        "5": "Preset 5",
+        "6": "Preset 6"
+      }
+    },
+    "preset_do_assign": {
+      "label": "Assign result to preset"
+    },
+    "preset_media": {
+      "label": "Preset {0}",
+      "description": "Music Assistant URI (provider://media_type/identifier) that plays when preset button {0} is pressed. Leave empty to keep the preset of the speaker itself."
+    },
+    "preset_media_stored": {
+      "label": "Preset {0}",
+      "description": "Music Assistant URI (provider://media_type/identifier) that plays when preset button {0} is pressed. Leave empty to keep the preset of the speaker itself. Stored on the speaker: {1}"
+    },
+    "bluetooth_pairing": {
+      "label": "Start Bluetooth pairing",
+      "description": "Puts the speaker in Bluetooth pairing mode, so a phone or tablet can connect to it."
+    },
+    "bluetooth_clear_paired": {
+      "label": "Forget paired Bluetooth devices",
+      "description": "Removes all Bluetooth devices the speaker is paired with."
+    }
+  },
+  "config_actions": {
+    "bluetooth_pairing_started": "{0} is now in Bluetooth pairing mode.",
+    "bluetooth_paired_cleared": "{0} forgot all paired Bluetooth devices.",
+    "preset_search_no_results": "Nothing found. Change the media type or the keywords and search again.",
+    "preset_assign_incomplete": "Select a result and a preset button first."
+  },
+  "player_options": {
+    "center_level": {
+      "name": "Center speaker level"
+    },
+    "rear_surround_level": {
+      "name": "Rear surround level"
+    },
+    "hdmi_cec_mode": {
+      "name": "HDMI CEC mode"
+    }
+  },
+  "errors": {
+    "command_failed": "Command failed on {0}: {1}",
+    "https_not_supported": "{0} can only play streams over http.",
+    "option_not_settable": "Option {0} can not be set on {1}.",
+    "preset_media_not_found": "{0} was not found in Music Assistant."
+  }
+}

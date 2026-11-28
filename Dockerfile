@@ -68,9 +68,13 @@ RUN uv venv $VIRTUAL_ENV
 # https://docs.astral.sh/uv/pip/compatibility/#packages-that-exist-on-multiple-indexes
 # Keep urllib3-future from hijacking the urllib3 namespace (see pyproject.toml).
 ENV URLLIB3_NO_OVERRIDE=1
-RUN uv pip install \
+# bosesoundtouchapi (bose_soundtouch_custom) pins an older websocket-client: override it with
+# the version requirements_all.txt holds for the other providers.
+RUN grep '^websocket-client==' requirements_all.txt > /tmp/overrides.txt && \
+    uv pip install \
     --index-strategy unsafe-best-match \
     --no-binary urllib3-future \
+    --override /tmp/overrides.txt \
     -r requirements_all.txt
 
 # Install PyAV from pre-built wheel (built against system FFmpeg in base image)

@@ -1,13 +1,16 @@
-"""Bose SoundTouch Player implementation."""
+"""Bose SoundTouch (Custom) player, based on the bosesoundtouchapi library."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable
+from functools import partial
+from typing import TYPE_CHECKING, Any
 from xml.etree.ElementTree import Element
 
-from bosesoundtouchapi import SoundTouchClient, SoundTouchDevice, SoundTouchNotifyCategorys
+from bosesoundtouchapi import SoundTouchClient, SoundTouchNotifyCategorys
 from bosesoundtouchapi.models import (
     AudioDspControls,
     NowPlayingStatus,
@@ -18,828 +21,1256 @@ from bosesoundtouchapi.models import (
     Zone,
     ZoneMember,
 )
+from bosesoundtouchapi.uri import SoundTouchNodes
 from bosesoundtouchapi.ws import SoundTouchWebSocket
-from music_assistant_models.config_entries import ConfigEntry, ConfigValueType
-from music_assistant_models.enums import ConfigEntryType, MediaType, PlaybackState, PlayerFeature
-from music_assistant_models.errors import MusicAssistantError
-from music_assistant_models.player import DeviceInfo, PlayerSoundMode, PlayerSource
+from music_assistant_models.config_entries import (
+    ConfigActionResult,
+    ConfigEntry,
+    ConfigValueOption,
+)
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    IdentifierType,
+    MediaType,
+    PlaybackState,
+    PlayerFeature,
+    PlayerType,
+    RepeatMode,
+)
+from music_assistant_models.errors import (
+    MediaNotFoundError,
+    MusicAssistantError,
+    PlayerCommandFailed,
+)
+from music_assistant_models.media_items import BrowseFolder
+from music_assistant_models.player import (
+    DeviceInfo,
+    PlayerOption,
+    PlayerOptionEntry,
+    PlayerOptionType,
+    PlayerOptionValueType,
+    PlayerSoundMode,
+    PlayerSource,
+)
 
-from music_assistant.models.player import Player, PlayerMedia
+from music_assistant.constants import (
+    CONF_ENTRY_FLOW_MODE,
+    PlaybackQuality,
+    create_sample_rates_config_entry,
+)
+from music_assistant.helpers.util import is_valid_mac_address
+from music_assistant.models.player import PlayerMedia
+from music_assistant.models.player_protocol import AnnouncementFeature, PlayerProtocol
 
-from .helpers import (
-    MEDIA_TYPE_OPTIONS,
+from .const import (
+    ACTION_BLUETOOTH_CLEAR_PAIRED,
+    ACTION_BLUETOOTH_PAIRING,
+    ACTION_PRESET_ASSIGN,
+    ACTION_PRESET_SEARCH,
+    AUDIO_DELAY_MAX,
+    AUDIO_DELAY_MIN,
+    AUDIO_DELAY_STEP,
+    CATEGORY_BLUETOOTH,
+    CATEGORY_PRESET_SEARCH,
+    CATEGORY_PRESETS,
+    CONF_APP_KEY,
+    CONF_PRESET_SEARCH_MEDIA_TYPE,
+    CONF_PRESET_SEARCH_QUERY,
+    CONF_PRESET_SEARCH_RESULT,
+    CONF_PRESET_SEARCH_TARGET,
+    DEFAULT_ANNOUNCEMENT_DURATION,
+    DEFAULT_PRESET_MEDIA_TYPE,
+    DEVICE_PRESET_SOURCE,
+    DEVICE_PRESET_TYPE,
+    INPUT_SOURCES,
+    MA_PLAYBACK_GRACE_PERIOD,
+    NON_SELECTABLE_SOURCES,
+    PLAY_STATE_PAUSED,
+    PLAY_STATE_PLAYING,
+    POLL_INTERVAL_CONNECTED,
+    POLL_INTERVAL_DISCONNECTED,
     PRESET_IDS,
-    _build_media_options,
-    _get_hdmi_cec_modes_options,
-    _media_type_from_config,
-    _str,
+    PRESET_SEARCHABLE_MEDIA_TYPES,
+    PROTOCOL_ID_PREFIX,
+    REPEAT_ALL,
+    REPEAT_ONE,
+    SHUFFLE_ON,
+    SOURCE_INVALID,
+    SOURCE_NOTIFICATION,
+    SOURCE_STANDBY,
+    SOURCE_STATUS_READY,
+    SOURCE_UPNP,
+    WEBSOCKET_PING_INTERVAL,
+    PlayerOptionKey,
+)
+from .helpers import (
+    NOTIFICATION_ERRORS,
+    SOUNDTOUCH_ERRORS,
+    SOUNDTOUCH_OR_MA_ERRORS,
+    mac_address_from_device_id,
+    normalize_device_id,
+    preset_media_key,
+    preset_media_type,
+    search_preset_media,
+    source_id,
+    split_source_id,
+    supports_uri,
 )
 
 if TYPE_CHECKING:
-    from music_assistant_models.media_items import MediaItemType
-    from zeroconf.asyncio import AsyncServiceInfo
+    from bosesoundtouchapi import SoundTouchDevice
 
-    from .provider import BoseSoundTouchPlayerProvider
+    from music_assistant.models.player import Player
+
+    from .provider import BoseSoundTouchCustomProvider
+
+# the notifications of the speaker this player follows
+WEBSOCKET_CATEGORIES = (
+    SoundTouchNotifyCategorys.WebSocketOpen,
+    SoundTouchNotifyCategorys.WebSocketClose,
+    SoundTouchNotifyCategorys.WebSocketError,
+    SoundTouchNotifyCategorys.nowPlayingUpdated,
+    SoundTouchNotifyCategorys.nowSelectionUpdated,
+    SoundTouchNotifyCategorys.volumeUpdated,
+    SoundTouchNotifyCategorys.zoneUpdated,
+    SoundTouchNotifyCategorys.sourcesUpdated,
+    SoundTouchNotifyCategorys.presetsUpdated,
+    SoundTouchNotifyCategorys.nameUpdated,
+    SoundTouchNotifyCategorys.infoUpdated,
+    SoundTouchNotifyCategorys.audiodspcontrols,
+    SoundTouchNotifyCategorys.audioproducttonecontrols,
+    SoundTouchNotifyCategorys.audioproductlevelcontrols,
+    SoundTouchNotifyCategorys.productcechdmicontrol,
+)
+OPTION_REFRESH_CATEGORIES = (
+    SoundTouchNotifyCategorys.nameUpdated.value,
+    SoundTouchNotifyCategorys.infoUpdated.value,
+    SoundTouchNotifyCategorys.audioproducttonecontrols.value,
+    SoundTouchNotifyCategorys.audioproductlevelcontrols.value,
+    SoundTouchNotifyCategorys.productcechdmicontrol.value,
+)
 
 
-class BoseSoundTouchPlayer(Player):
-    """Bose SoundTouch Player implementation."""
+class BoseSoundTouchCustomPlayer(PlayerProtocol):
+    """The protocol object of one Bose SoundTouch speaker."""
 
     def __init__(
         self,
-        provider: BoseSoundTouchPlayerProvider,
-        player_id: str,
-        soundtouchdevice: SoundTouchDevice,
-        ip_address: str,
-        info: AsyncServiceInfo | None = None,
+        provider: BoseSoundTouchCustomProvider,
+        protocol_id: str,
+        device: SoundTouchDevice,
     ) -> None:
-        """Initialize Bose SoundTouch Player."""
-        super().__init__(provider, player_id)
-        self._soundtouchdevice = soundtouchdevice
-        self._ip_address = ip_address
-        self._info = info
-        self._client = SoundTouchClient(soundtouchdevice)
-        self._socket: SoundTouchWebSocket | None = None
-        self._caps = self._client.GetCapabilities()
-        self._ws_supported: bool = self._caps is not None and self._caps.IsWebSocketApiProxyCapable
-        self._connected: bool = False
-        self._attr_name = self._soundtouchdevice.DeviceName
-        self._attr_available = True
-        self._attr_supported_features = {
-            PlayerFeature.NEXT_PREVIOUS,
-            PlayerFeature.PAUSE,
-            PlayerFeature.PLAY_MEDIA,
-            PlayerFeature.POWER,
-            PlayerFeature.SEEK,
-            PlayerFeature.SELECT_SOURCE,
-            PlayerFeature.SET_MEMBERS,
-            PlayerFeature.VOLUME_MUTE,
-            PlayerFeature.VOLUME_SET,
-            PlayerFeature.SELECT_SOUND_MODE,
-        }
-        device_info = DeviceInfo(
-            model=self._soundtouchdevice.DeviceType,
-            manufacturer=(
-                self._info.decoded_properties.get("MANUFACTURER") or "Bose"
-                if self._info
-                else "Bose"
-            ),
-        )
-        device_info.ip_address = self._soundtouchdevice.Host
-        device_info.mac_address = self._soundtouchdevice.MacAddress
-        self._attr_device_info = device_info
-        self._set_attributes()
+        """
+        Initialize the protocol object of a speaker.
 
-        # register or update player in provider
-        self.mass.loop.call_soon_threadsafe(
-            asyncio.create_task, self.mass.players.register_or_update(self)
-        )
+        :param provider: The provider the speaker was found by.
+        :param protocol_id: The id of this protocol object.
+        :param device: The (connected) SoundTouch device of the speaker.
+        """
+        super().__init__(provider, protocol_id)
+        self._device = device
+        self._client = SoundTouchClient(device)
+        self._capabilities: Any = None
+        app_key = provider.get_config_value(CONF_APP_KEY)
+        self._app_key = str(app_key) if app_key else None
+        self._websocket: SoundTouchWebSocket | None = None
+        self._websocket_generation = 0
+        self._websocket_connected = False
+        self._websocket_retry_after = 0.0
+        # the media Music Assistant handed to the speaker, while the speaker plays it
+        self._ma_media: PlayerMedia | None = None
+        self._ma_media_started = 0.0
+        self._now_playing: Any = None
+        self._source_items: list[Any] = []
+        self._device_presets: dict[int, Any] = {}
+        self._preset_search_results: list[ConfigValueOption] = []
+        self._attr_needs_poll = True
 
-        # initialize websocket connection if supported
-        if self._ws_supported:
-            self.mass.loop.create_task(self._initialize_websocket())
-
-    async def on_config_updated(self) -> None:
-        """Handle logic when the PlayerConfig is first loaded or updated."""
-        await self._apply_presets_to_device()
-        await self._set_hdmi_cec_mode()
+    async def setup(self) -> None:
+        """Fetch the capabilities and the initial state of the speaker."""
+        self._capabilities = await self._run(self._client.GetCapabilities)
+        self._set_static_attributes()
+        await self._refresh_state()
+        await self._refresh_sources()
+        await self._refresh_sound_modes()
+        await self._refresh_options()
+        await self._refresh_device_presets()
 
     @property
-    def needs_poll(self) -> bool:
-        """Return if the player needs to be polled for updates."""
-        return not self._ws_supported
+    def device_id(self) -> str:
+        """Return the Bose device id of the speaker."""
+        return normalize_device_id(str(self._device.DeviceId))
+
+    @property
+    def ip_address(self) -> str:
+        """Return the address the speaker is reached on."""
+        return str(self._device.Host)
 
     @property
     def poll_interval(self) -> int:
-        """Return the interval in seconds to poll the player for state updates."""
-        return 5 if self._attr_playback_state == PlaybackState.PLAYING else 30
+        """Return the interval in seconds to poll the speaker."""
+        if self._websocket_connected:
+            return POLL_INTERVAL_CONNECTED
+        return POLL_INTERVAL_DISCONNECTED
 
-    async def get_config_entries(
-        self, action: str | None = None, values: dict[str, ConfigValueType] | None = None
-    ) -> list[ConfigEntry]:
-        """Return all (provider/player specific) Config Entries for the player."""
-        entries = []
+    @property
+    def default_playback_quality(self) -> PlaybackQuality:
+        """Return the playback quality to use when the user picked none."""
+        # the DLNA renderer of the speakers plays mp3 most reliably
+        return PlaybackQuality.COMPRESSED
 
-        # implement selection for soundtouch preset buttons
-        for preset_id in PRESET_IDS:
-            media_type_key = f"preset_{preset_id}_media_type"
-            search_key = f"preset_{preset_id}_search"
-            selected_key = f"preset_{preset_id}_selected"
-            media_key = f"preset_{preset_id}_media"
+    @property
+    def stops_on_pause(self) -> bool:
+        """Return whether a pause would stop what the speaker plays now."""
+        # a paused DLNA stream does not resume reliably, so Music Assistant restarts it instead
+        return self._ma_media is not None
 
-            search_action = f"preset_{preset_id}_do_search"
-            copy_action = f"preset_{preset_id}_copy"
+    @property
+    def announcement_features(self) -> set[AnnouncementFeature]:
+        """Return the announcement-behaviour hints for this speaker."""
+        # the notification API sets the level itself and restores it afterwards
+        return {AnnouncementFeature.SUPPORTS_VOLUME, AnnouncementFeature.APPLIES_VOLUME}
 
-            values_dict = cast("dict[str, Any]", values or {})
-            media_type = _media_type_from_config(values_dict, media_type_key)
-            query = _str(values_dict, search_key)
-            selected_media = _str(values_dict, selected_key)
-            media_value = _str(values_dict, media_key)
+    async def on_config_updated(self) -> None:
+        """Write the preset buttons mapped to Music Assistant content to the speaker."""
+        try:
+            await self._sync_presets_to_device()
+        except SOUNDTOUCH_OR_MA_ERRORS as err:
+            self.logger.warning("Failed to write the presets of %s: %s", self.display_name, err)
 
-            # action execute
-            if action == copy_action and selected_media:
-                media_value = selected_media
+    async def on_attach(self, player: Player) -> None:
+        """Follow the notifications of the speaker while the protocol is attached."""
+        self._start_websocket()
 
-            # Dropdown options
-            media_options = await _build_media_options(
-                mass=self.mass,
-                media_type=media_type,
-                query=query,
-                selected_media=selected_media,
-                refresh=action in (search_action, copy_action),
-            )
+    async def on_detach(self) -> None:
+        """Stop following the notifications of the speaker."""
+        self._stop_websocket()
+        await super().on_detach()
 
-            show_results = bool(media_options)
+    async def on_power_cut(self) -> None:
+        """Drop the connection to a speaker whose power was cut."""
+        self._stop_websocket()
+        self._attr_available = False
+        self.update_state()
 
-            # divider
-            entries.append(
-                ConfigEntry(
-                    key=f"preset_{preset_id}_header",
-                    type=ConfigEntryType.DIVIDER,
-                    translation_key="preset_header",
-                    translation_params=[str(preset_id)],
-                    required=False,
-                )
-            )
+    async def on_power_restored(self) -> None:
+        """Connect to the speaker again once its power is back."""
+        self._stop_websocket()
+        await self.poll()
 
-            # Media type
-            entries.append(
-                ConfigEntry(
-                    key=media_type_key,
-                    type=ConfigEntryType.STRING,
-                    translation_key="preset_media_type",
-                    translation_params=[str(preset_id)],
-                    options=MEDIA_TYPE_OPTIONS,
-                    value=media_type.value,
-                    required=False,
-                )
-            )
-
-            # Searchfield
-            entries.append(
-                ConfigEntry(
-                    key=search_key,
-                    type=ConfigEntryType.STRING,
-                    translation_key="preset_search",
-                    translation_params=[str(preset_id)],
-                    value=query,
-                    required=False,
-                )
-            )
-
-            # Search button
-            entries.append(
-                ConfigEntry(
-                    key=f"preset_{preset_id}_search_btn",
-                    type=ConfigEntryType.ACTION,
-                    translation_key="preset_search_button",
-                    translation_params=[str(preset_id)],
-                    action=search_action,
-                )
-            )
-
-            # Dropdown with results
-            if show_results:
-                entries.append(
-                    ConfigEntry(
-                        key=selected_key,
-                        type=ConfigEntryType.STRING,
-                        translation_key="preset_search_result",
-                        translation_params=[str(preset_id)],
-                        options=media_options,
-                        value=selected_media,
-                        required=False,
-                    )
-                )
-
-                # Copy button
-                entries.append(
-                    ConfigEntry(
-                        key=f"preset_{preset_id}_copy_btn",
-                        type=ConfigEntryType.ACTION,
-                        translation_key="preset_take_button",
-                        translation_params=[str(preset_id)],
-                        action=copy_action,
-                    )
-                )
-
-            # Final uri
-            entries.append(
-                ConfigEntry(
-                    key=media_key,
-                    type=ConfigEntryType.STRING,
-                    translation_key="preset_uri",
-                    translation_params=[str(preset_id)],
-                    value=media_value,
-                    required=False,
-                )
-            )
-
-        # implement hdmi cec control setting
-        if self._caps.IsProductCecHdmiControlCapable:
-            entries.append(
-                ConfigEntry(
-                    key="hdmi_settings_header",
-                    type=ConfigEntryType.DIVIDER,
-                    translation_key="hdmi_settings",
-                    required=False,
-                )
-            )
-            await self._get_current_hdmi_cec_mode()
-            entries.append(
-                ConfigEntry(
-                    key="hdmi_cec_mode",
-                    type=ConfigEntryType.STRING,
-                    options=_get_hdmi_cec_modes_options(),
-                    translation_key="hdmi_cec_mode",
-                    # value=curr_hdmi_cec_mode,
-                    required=False,
-                )
-            )
-
-        return list(entries)
+    async def poll(self) -> None:
+        """Poll the speaker; also tells whether it can still be reached."""
+        try:
+            await self._refresh_state()
+        except SOUNDTOUCH_ERRORS as err:
+            if self._attr_available:
+                self.logger.info("%s can not be reached: %s", self.display_name, err)
+                self._attr_available = False
+                self._stop_websocket()
+                self.update_state()
+            return
+        came_back = not self._attr_available
+        self._attr_available = True
+        if came_back:
+            self.logger.info("%s can be reached again", self.display_name)
+            await self._refresh_sources()
+            await self._refresh_options()
+        if (
+            self.player is not None
+            and self._websocket is None
+            and time.time() >= self._websocket_retry_after
+        ):
+            # only while attached: on_detach is what stops the websocket again
+            self._start_websocket()
+        self.update_state()
 
     async def power(self, powered: bool) -> None:
-        """Handle POWER command on the player."""
-        try:
-            if powered:
-                self._client.PowerOn()
-            else:
-                self._client.PowerOff()
-                self._attr_playback_state = PlaybackState.IDLE
-            self._attr_powered = powered
-            self.update_state()
-        except Exception as exc:
-            raise MusicAssistantError(
-                f"Failed to set power state to {powered} for player {self.player_id}: {exc}"
-            ) from exc
+        """Handle POWER command on the speaker."""
+        if powered:
+            await self._command(self._client.PowerOn)
+        else:
+            await self._command(self._client.PowerOff)
+            self._ma_media = None
+        self._attr_powered = powered
+        self.update_state()
 
     async def volume_set(self, volume_level: int) -> None:
-        """Handle VOLUME_SET command on the player."""
-        try:
-            self._client.SetVolumeLevel(volume_level)
-            self._attr_volume_level = volume_level
-            self.update_state()
-        except Exception as exc:
-            raise MusicAssistantError(
-                f"Failed to set volume level to {volume_level} for player {self.player_id}: {exc}"
-            ) from exc
+        """Handle VOLUME_SET command on the speaker."""
+        await self._command(self._client.SetVolumeLevel, volume_level)
+        self._attr_volume_level = volume_level
+        self.update_state()
 
     async def volume_mute(self, muted: bool) -> None:
-        """Handle VOLUME_MUTE command on the player."""
-        try:
-            if muted:
-                self._client.MuteOn()
-            else:
-                self._client.MuteOff()
-            self._attr_volume_muted = muted
-            self.update_state()
-        except Exception as exc:
-            raise MusicAssistantError(
-                f"Failed to set volume mute to {muted} for player {self.player_id}: {exc}"
-            ) from exc
+        """Handle VOLUME_MUTE command on the speaker."""
+        await self._command(self._client.MuteOn if muted else self._client.MuteOff)
+        self._attr_volume_muted = muted
+        self.update_state()
 
     async def play(self) -> None:
-        """Handle PLAY command on the player."""
-        try:
-            self._client.MediaPlay()
-            self._attr_playback_state = PlaybackState.PLAYING
-            self.update_state()
-        except Exception as exc:
-            raise MusicAssistantError(
-                f"Failed to play media on player {self.player_id}: {exc}"
-            ) from exc
-
-    async def stop(self) -> None:
-        """Handle STOP command on the player."""
-        try:
-            self._client.MediaStop()
-            self._attr_playback_state = PlaybackState.IDLE
-            self.update_state()
-        except Exception as exc:
-            raise MusicAssistantError(
-                f"Failed to stop media on player {self.player_id}: {exc}"
-            ) from exc
-
-    async def pause(self) -> None:
-        """Handle PAUSE command on the player."""
-        try:
-            self._client.MediaPause()
-            self._attr_playback_state = PlaybackState.PAUSED
-            self.update_state()
-        except Exception as exc:
-            raise MusicAssistantError(
-                f"Failed to pause media on player {self.player_id}: {exc}"
-            ) from exc
-
-    async def next_track(self) -> None:
-        """Handle NEXT command on the player."""
-        try:
-            self._client.MediaNextTrack()
-        except Exception as exc:
-            raise MusicAssistantError(
-                f"Failed to play next track on player {self.player_id}: {exc}"
-            ) from exc
-
-    async def previous_track(self) -> None:
-        """Handle PREVIOUS command on the player."""
-        try:
-            self._client.MediaPreviousTrack()
-        except Exception as exc:
-            raise MusicAssistantError(
-                f"Failed to play previous track on player {self.player_id}: {exc}"
-            ) from exc
-
-    async def seek(self, position: float) -> None:
-        """Handle SEEK command on the player."""
-        try:
-            self._client.MediaSeekToTime(int(position))
-            self._attr_elapsed_time = position
-            self._attr_elapsed_time_last_updated = time.time()
-            self.update_state()
-        except Exception as exc:
-            raise MusicAssistantError(
-                f"Failed to seek to position {position} on player {self.player_id}: {exc}"
-            ) from exc
-
-    async def play_media(self, media: PlayerMedia) -> None:
-        """Handle playing media on the player."""
-        try:
-            media_url = await self.provider.mass.streams.resolve_stream_url(self.player_id, media)
-            self._client.PlayUrlDlna(
-                url=media_url,
-                artist=media.artist or "",
-                album=media.album,
-                track=media.title,
-                artUrl=media.image_url or None,
-            )
-        except Exception as exc2:
-            self.logger.error("Error playing media with DLNA method: %s", exc2)
-
+        """Handle PLAY (resume) command on a source of the speaker."""
+        await self._command(self._client.MediaPlay)
         self._attr_playback_state = PlaybackState.PLAYING
         self.update_state()
 
-    async def select_source(self, source: str) -> None:
-        """Select a source for the player."""
+    async def pause(self) -> None:
+        """Handle PAUSE command on a source of the speaker."""
+        await self._command(self._client.MediaPause)
+        self._attr_playback_state = PlaybackState.PAUSED
+        self.update_state()
+
+    async def stop(self) -> None:
+        """Handle STOP command on the speaker."""
+        await self._command(self._client.MediaStop)
+        self._ma_media = None
+        self._attr_playback_state = PlaybackState.IDLE
+        self._attr_active_source = None
+        self._attr_current_media = None
+        self.update_state()
+
+    async def next_track(self) -> None:
+        """Handle NEXT command on a source of the speaker."""
+        await self._command(self._client.MediaNextTrack)
+
+    async def previous_track(self) -> None:
+        """Handle PREVIOUS command on a source of the speaker."""
+        await self._command(self._client.MediaPreviousTrack)
+
+    async def seek(self, position: int) -> None:
+        """Handle SEEK command on a source of the speaker."""
+        await self._command(self._client.MediaSeekToTime, int(position))
+        self._attr_elapsed_time = float(position)
+        self._attr_elapsed_time_last_updated = time.time()
+        self.update_state()
+
+    async def set_shuffle(self, shuffle_enabled: bool) -> None:
+        """Handle SET SHUFFLE command on a source of the speaker."""
+        await self._command(
+            self._client.MediaShuffleOn if shuffle_enabled else self._client.MediaShuffleOff
+        )
+
+    async def set_repeat(self, repeat_mode: RepeatMode) -> None:
+        """Handle SET REPEAT command on a source of the speaker."""
+        match repeat_mode:
+            case RepeatMode.ONE:
+                await self._command(self._client.MediaRepeatOne)
+            case RepeatMode.ALL:
+                await self._command(self._client.MediaRepeatAll)
+            case _:
+                await self._command(self._client.MediaRepeatOff)
+
+    async def play_media(self, media: PlayerMedia) -> None:
+        """Play a stream of Music Assistant on the speaker, over its DLNA renderer."""
+        url = await self.mass.streams.resolve_stream_url(self.protocol_id, media)
+        if not url.startswith("http://"):
+            # the DLNA renderer of the speakers can not play https
+            msg = f"{self.display_name} can only play http streams, got {url}"
+            raise PlayerCommandFailed(
+                msg,
+                translation_key="https_not_supported",
+                translation_owner=self.translation_owner,
+                translation_args=[self.display_name],
+            )
+        self._ma_media = media
+        self._ma_media_started = time.time()
         try:
-            if ":" in source:
-                source_name, source_account = source.split(":", 1)
-            else:
-                source_name, source_account = source, ""
-            self._client.SelectSource(source_name, source_account)
-        except Exception as exc:
-            self.logger.error("Error selecting source %s: %s", source, exc)
+            await self._command(
+                partial(
+                    self._client.PlayUrlDlna,
+                    url=url,
+                    artist=media.artist or "",
+                    album=media.album or "",
+                    track=media.title or "",
+                    artUrl=media.image_url or None,
+                )
+            )
+        except PlayerCommandFailed:
+            self._ma_media = None
+            raise
+        self._attr_active_source = self.protocol_id
+        self._attr_current_media = media
+        self._attr_playback_state = PlaybackState.PLAYING
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
+        self.update_state()
+
+    async def play_announcement(
+        self, announcement: PlayerMedia, volume_level: int | None = None
+    ) -> None:
+        """Play an announcement over the notification API of the speaker."""
+        self.logger.debug("Playing announcement %s on %s", announcement.uri, self.display_name)
+        await self._command(
+            partial(
+                self._client.PlayUrl,
+                url=announcement.uri,
+                artist=announcement.artist or "",
+                album=announcement.album or "",
+                track=announcement.title or "",
+                volumeLevel=volume_level or 0,
+                appKey=self._app_key,
+            )
+        )
+        # the notification API reports no completion, and the audio is only served for as long
+        # as this call runs: wait out the announcement
+        duration = await self.mass.streams.get_announcement_duration(announcement)
+        await asyncio.sleep(duration or DEFAULT_ANNOUNCEMENT_DURATION)
+
+    async def select_source(self, source: str) -> None:
+        """Handle SELECT SOURCE command on the speaker."""
+        source_name, source_account = split_source_id(source)
+        await self._command(self._client.SelectSource, source_name, source_account)
+        self._ma_media = None
+        await self._refresh_now_playing()
+        self.update_state()
+
+    async def select_sound_mode(self, sound_mode: str) -> None:
+        """Handle SELECT SOUND MODE command on the speaker."""
+        await self._command(
+            self._client.SetAudioDspControls, AudioDspControls(audioMode=sound_mode)
+        )
+        self._attr_active_sound_mode = sound_mode
+        self.update_state()
+
+    async def set_option(self, option_key: str, option_value: PlayerOptionValueType) -> None:
+        """Handle SET_OPTION command on the speaker."""
+        match option_key:
+            case PlayerOptionKey.NETWORK_NAME:
+                await self._command(self._client.SetName, str(option_value))
+            case PlayerOptionKey.BASS if self._has_tone_controls:
+                await self._set_tone_control("Bass", int(option_value))
+            case PlayerOptionKey.BASS:
+                await self._command(self._client.SetBassLevel, int(option_value))
+            case PlayerOptionKey.TREBLE:
+                await self._set_tone_control("Treble", int(option_value))
+            case PlayerOptionKey.CENTER_LEVEL:
+                await self._set_level_control("FrontCenterSpeakerLevel", int(option_value))
+            case PlayerOptionKey.REAR_SURROUND_LEVEL:
+                await self._set_level_control("RearSurroundSpeakersLevel", int(option_value))
+            case PlayerOptionKey.BALANCE:
+                await self._command(self._client.SetBalanceLevel, int(option_value))
+            case PlayerOptionKey.AUDIO_DELAY:
+                await self._command(
+                    self._client.SetAudioDspControls,
+                    AudioDspControls(videoSyncAudioDelay=int(option_value)),
+                )
+            case PlayerOptionKey.HDMI_CEC_MODE:
+                control = ProductCecHdmiControl()
+                control.CecMode = str(option_value)
+                await self._command(self._client.SetProductCecHdmiControl, control)
+            case _:
+                msg = f"Option {option_key} can not be set on {self.display_name}"
+                raise PlayerCommandFailed(
+                    msg,
+                    translation_key="option_not_settable",
+                    translation_owner=self.translation_owner,
+                    translation_args=[option_key, self.display_name],
+                )
+        await self._refresh_options()
+        self.update_state()
 
     async def set_members(
         self,
         player_ids_to_add: list[str] | None = None,
         player_ids_to_remove: list[str] | None = None,
     ) -> None:
-        """Handle SET_MEMEBERS command on the player."""
-        player_ids_to_add = player_ids_to_add or []
-        player_ids_to_remove = player_ids_to_remove or []
-        soundtouch_player_ids_to_add = {x for x in player_ids_to_add if not x.startswith("ap")}
-        soundtouch_player_ids_to_remove = {
-            x for x in player_ids_to_remove if not x.startswith("ap")
+        """Handle SET_MEMBERS command with the multiroom zone of the speaker."""
+        members_to_add = [
+            member
+            for protocol_id in player_ids_to_add or []
+            if protocol_id != self.protocol_id
+            and (member := self._zone_member(protocol_id)) is not None
+        ]
+        device_ids_to_remove = {
+            protocol_id.removeprefix(PROTOCOL_ID_PREFIX)
+            for protocol_id in player_ids_to_remove or []
+            if protocol_id != self.protocol_id
         }
-        if soundtouch_player_ids_to_add or soundtouch_player_ids_to_remove:
-            self.logger.debug(
-                "Setting group members, adding: %s, removing: %s",
-                soundtouch_player_ids_to_add,
-                soundtouch_player_ids_to_remove,
-            )
-            try:
-                zone_state = self._client.GetZoneStatus()
-                self.logger.debug("Current zone state: %s", zone_state)
-
-                members_to_add = []
-                members_to_remove = []
-
-                for player_id in soundtouch_player_ids_to_add:
-                    if zone_state.MasterDeviceId:  # If current player is master add them as ZoneMember else as SoundTouchDevice
-                        members_to_add.append(ZoneMember(deviceId=player_id))
-                    else:
-                        player = self.mass.players.get_player(player_id)
-                        if player is None:
-                            return
-                        ip_address = player.device_info.ip_address
-                        members_to_add.append(SoundTouchDevice(host=ip_address))
-
-                for player_id in soundtouch_player_ids_to_remove:
-                    members_to_remove.append(ZoneMember(deviceId=player_id))
-
-                if (
-                    zone_state.MasterDeviceId is None and members_to_add
-                ):  # if no zone exists create a new zone else add members to existing zone
-                    self._client.CreateZoneFromDevices(self._soundtouchdevice, members_to_add)
-                else:
-                    if members_to_add:
-                        self._client.AddZoneMembers(members_to_add)
-                    if members_to_remove:
-                        self._client.RemoveZoneMembers(members_to_remove)
-
-            except Exception as exc:
-                self.logger.error("Error getting zone status: %s", exc)
-                return
-
-    async def select_sound_mode(self, sound_mode: str) -> None:
-        """Handle sound mode command."""
-        if not self._caps.IsAudioDspControlsCapable:
-            return
-
-        try:
-            audio_dsp_controls = AudioDspControls()
-            audio_dsp_controls.AudioMode = sound_mode
-            self._client.SetAudioDspControls(audio_dsp_controls)
-        except Exception as exc:
-            self.logger.error("Error setting audio mode: %s", exc)
-
-    async def ungroup(self) -> None:
-        """Handle UNGROUP command on the player."""
-        try:
-            self._client.RemoveZone()
-        except Exception as exc:
-            self.logger.error("Error ungrouping player: %s", exc)
-
-    async def on_unload(self) -> None:
-        """Handle unload of the player."""
-        if self._socket:
-            self._socket.StopNotification()
-            self._socket.ClearListeners()
-            self._socket = None
-
-        try:
-            self._client.MediaStop()
-        except Exception as exc:
-            self.logger.warning("Error stopping player: %s", exc)
-
-    def reconnect(self) -> None:
-        """Handle reconnect if play is back online."""
-        self._attr_available = True
+        zone = await self._command(self._client.GetZoneStatus)
+        leads_zone = self._leads_zone(zone)
+        if members_to_add:
+            if leads_zone:
+                await self._command(self._client.AddZoneMembers, members_to_add)
+            else:
+                new_zone = Zone(
+                    masterDeviceId=self.device_id,
+                    masterIpAddress=self.ip_address,
+                    isZoneMaster=True,
+                )
+                # the members argument of Zone fails on ZoneMember objects (bosesoundtouchapi
+                # 1.0.87), so they are added one by one instead
+                for member in members_to_add:
+                    new_zone.AddMember(member)
+                await self._command(self._client.CreateZone, new_zone)
+                leads_zone = True
+        if device_ids_to_remove and leads_zone:
+            zone = await self._command(self._client.GetZoneStatus)
+            other_members = [
+                member
+                for member in zone.Members
+                if normalize_device_id(str(member.DeviceId)) != self.device_id
+            ]
+            members_to_remove = [
+                member
+                for member in other_members
+                if normalize_device_id(str(member.DeviceId)) in device_ids_to_remove
+            ]
+            if members_to_remove and len(members_to_remove) == len(other_members):
+                await self._command(self._client.RemoveZone)
+            elif members_to_remove:
+                await self._command(self._client.RemoveZoneMembers, members_to_remove)
+        await self._refresh_zone()
         self.update_state()
+        for protocol_id in [*(player_ids_to_add or []), *(player_ids_to_remove or [])]:
+            if protocol_id != self.protocol_id and (
+                protocol := self.provider.get_protocol(protocol_id)
+            ):
+                protocol.update_state()
 
-        # reconnect websocket
-        if self._ws_supported:
-            self.mass.loop.create_task(self._initialize_websocket())
-
-    def _set_attributes(self) -> None:
-        """Update/set (dynamic) properties."""
-        # set volume information
-        volume_info = None
-        try:
-            volume_info = self._client.GetVolume()
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to retrieve volume information for player %s: %s", self.player_id, exc
+    async def get_config_entries(self) -> list[ConfigEntry]:
+        """Return the config entries of the speaker."""
+        entries = [
+            *await super().get_config_entries(),
+            CONF_ENTRY_FLOW_MODE,
+            create_sample_rates_config_entry(max_sample_rate=48000, max_bit_depth=16),
+            *self._preset_search_config_entries(),
+            *self._preset_config_entries(),
+        ]
+        if supports_uri(self._device, SoundTouchNodes.enterBluetoothPairing.Path):
+            entries.append(
+                ConfigEntry(
+                    key=ACTION_BLUETOOTH_PAIRING,
+                    type=ConfigEntryType.ACTION,
+                    action=ACTION_BLUETOOTH_PAIRING,
+                    category=CATEGORY_BLUETOOTH,
+                )
             )
-        if isinstance(volume_info, Volume):
-            self._attr_volume_level = volume_info.Actual
-            self._attr_volume_muted = volume_info.IsMuted
-
-        # set source list
-        self._attr_source_list = self._get_source_list()
-
-        # set sound modes
-        self._attr_sound_mode_list = self._get_sound_modes_list()
-
-        # update initial now playing info
-        try:
-            now_playing_status = self._client.GetNowPlayingStatus()
-            self._update_now_playing_info(now_playing_status)
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to retrieve now playing information for player %s: %s", self.player_id, exc
+        if supports_uri(self._device, SoundTouchNodes.clearBluetoothPaired.Path):
+            entries.append(
+                ConfigEntry(
+                    key=ACTION_BLUETOOTH_CLEAR_PAIRED,
+                    type=ConfigEntryType.ACTION,
+                    action=ACTION_BLUETOOTH_CLEAR_PAIRED,
+                    category=CATEGORY_BLUETOOTH,
+                )
             )
+        return entries
 
-        # update initial zone members state
-        try:
-            zone_state = self._client.GetZoneStatus()
-            self._update_zone_state(zone_state)
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to retrieve zone information for player %s: %s", self.player_id, exc
+    async def handle_config_action(
+        self, action: str
+    ) -> list[ConfigEntry] | ConfigActionResult | None:
+        """
+        Run a pressed action button of the config of the speaker.
+
+        :param action: The action id of the pressed button.
+        """
+        if action == ACTION_PRESET_SEARCH:
+            return await self._run_preset_search()
+        if action == ACTION_PRESET_ASSIGN:
+            return await self._assign_preset_search_result()
+        if action == ACTION_BLUETOOTH_PAIRING:
+            await self._command(self._client.EnterBluetoothPairing)
+            return ConfigActionResult(
+                translation_key="bluetooth_pairing_started",
+                translation_args=[self.display_name],
             )
+        if action == ACTION_BLUETOOTH_CLEAR_PAIRED:
+            await self._command(self._client.ClearBluetoothPaired)
+            return ConfigActionResult(
+                translation_key="bluetooth_paired_cleared",
+                translation_args=[self.display_name],
+            )
+        return await super().handle_config_action(action)
 
-    def _get_source_list(self) -> list[PlayerSource]:
-        """Return list of available (native) sources for this player."""
-        sources = []
+    async def _run(self, func: Callable[..., Any], *args: Any) -> Any:
+        """Run a (blocking) call of the bosesoundtouchapi library off the event loop."""
+        return await asyncio.to_thread(func, *args)
+
+    async def _command(self, func: Callable[..., Any], *args: Any) -> Any:
+        """Run a call of the bosesoundtouchapi library that a user command depends on."""
         try:
-            source_list = self._client.GetSourceList()
-            for source in source_list.SourceItems:
-                source_id = source.Source
-                if source.SourceAccount:
-                    source_id += f":{source.SourceAccount}"
+            return await self._run(func, *args)
+        except SOUNDTOUCH_ERRORS as err:
+            msg = f"Command failed on {self.display_name}: {err}"
+            raise PlayerCommandFailed(
+                msg,
+                translation_key="command_failed",
+                translation_owner=self.translation_owner,
+                translation_args=[self.display_name, str(err)],
+            ) from err
 
-                passive = source.Source.upper() in ("SPOTIFY")
+    @property
+    def _has_tone_controls(self) -> bool:
+        """Return whether the speaker has bass and treble controls (the soundbars)."""
+        return bool(self._capabilities and self._capabilities.IsAudioProductToneControlsCapable)
 
-                sources.append(
-                    PlayerSource(
-                        id=source_id,
-                        name=source.SourceTitle,
-                        passive=passive,
-                        can_play_pause=True,
-                        can_next_previous=True,
-                        can_seek=True,
+    def _set_static_attributes(self) -> None:
+        """Set the values that do not change while the speaker is connected."""
+        device = self._device
+        self._attr_name = str(device.DeviceName or self.device_id)
+        self._attr_type = PlayerType.PLAYER
+        self._attr_can_group_with = {self.provider.instance_id}
+        self._attr_supported_features = {
+            PlayerFeature.POWER,
+            PlayerFeature.VOLUME_SET,
+            PlayerFeature.VOLUME_MUTE,
+            PlayerFeature.PAUSE,
+            PlayerFeature.NEXT_PREVIOUS,
+            PlayerFeature.SEEK,
+            PlayerFeature.PLAY_MEDIA,
+            PlayerFeature.SELECT_SOURCE,
+            PlayerFeature.SET_MEMBERS,
+            PlayerFeature.OPTIONS,
+        }
+        if self._app_key and supports_uri(device, SoundTouchNodes.speaker.Path):
+            self._attr_supported_features.add(PlayerFeature.PLAY_ANNOUNCEMENT)
+        software_version = next(
+            (
+                component.SoftwareVersion
+                for component in device.Components or []
+                if component.ComponentCategory == "SCM" and component.SoftwareVersion
+            ),
+            None,
+        )
+        self._attr_device_info = DeviceInfo(
+            model=str(device.DeviceType or "SoundTouch"),
+            manufacturer="Bose",
+            software_version=software_version,
+        )
+        self._attr_device_info.add_identifier(IdentifierType.UUID, self.device_id)
+        mac_address = mac_address_from_device_id(str(device.MacAddress or self.device_id))
+        if is_valid_mac_address(mac_address):
+            self._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, mac_address)
+        self._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, self.ip_address)
+
+    async def _refresh_state(self) -> None:
+        """Refresh what the speaker plays, its volume and its zone."""
+        await self._refresh_now_playing()
+        self._apply_volume(await self._run(self._client.GetVolume))
+        await self._refresh_zone()
+
+    async def _refresh_now_playing(self) -> None:
+        """Refresh what the speaker plays."""
+        self._apply_now_playing(await self._run(self._client.GetNowPlayingStatus))
+
+    async def _refresh_zone(self) -> None:
+        """Refresh the multiroom zone of the speaker."""
+        self._apply_zone(await self._run(self._client.GetZoneStatus))
+
+    async def _refresh_sources(self) -> None:
+        """Refresh the sources the speaker offers."""
+        try:
+            source_list = await self._run(self._client.GetSourceList)
+        except SOUNDTOUCH_ERRORS as err:
+            self.logger.debug("Failed to fetch the sources of %s: %s", self.display_name, err)
+            return
+        self._source_items = list(source_list.SourceItems or [])
+        self._rebuild_source_list()
+
+    async def _refresh_sound_modes(self) -> None:
+        """Refresh the sound modes (audio DSP modes) the speaker offers."""
+        if not (self._capabilities and self._capabilities.IsAudioDspControlsCapable):
+            return
+        try:
+            controls = await self._run(self._client.GetAudioDspControls)
+        except SOUNDTOUCH_ERRORS as err:
+            self.logger.debug("Failed to fetch the sound modes of %s: %s", self.display_name, err)
+            return
+        modes = controls.ToSupportedAudioModesArray() or []
+        titles = controls.ToSupportedAudioModeTitlesArray() or []
+        self._attr_sound_mode_list = [
+            PlayerSoundMode(id=mode, name=titles[index] if index < len(titles) else mode)
+            for index, mode in enumerate(modes)
+            if mode
+        ]
+        self._attr_active_sound_mode = controls.AudioMode or None
+        if self._attr_sound_mode_list:
+            self._attr_supported_features.add(PlayerFeature.SELECT_SOUND_MODE)
+
+    async def _refresh_options(self) -> None:
+        """Refresh the native settings of the speaker that are offered as player options."""
+        options: list[PlayerOption] = []
+        capabilities = self._capabilities
+        with contextlib.suppress(*SOUNDTOUCH_ERRORS):
+            info = await self._run(self._client.GetInformation)
+            if info.DeviceName:
+                self._attr_name = str(info.DeviceName)
+                options.append(
+                    PlayerOption(
+                        key=PlayerOptionKey.NETWORK_NAME,
+                        name="Network name",
+                        translation_key=PlayerOptionKey.NETWORK_NAME,
+                        type=PlayerOptionType.STRING,
+                        value=str(info.DeviceName),
                     )
                 )
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to retrieve source list for player %s: %s", self.player_id, exc
-            )
-        return sources
+        if self._has_tone_controls:
+            with contextlib.suppress(*SOUNDTOUCH_ERRORS):
+                tone = await self._run(self._client.GetAudioProductToneControls)
+                options.extend(
+                    _level_option(key, name, level)
+                    for key, name, level in (
+                        (PlayerOptionKey.BASS, "Bass", tone.Bass),
+                        (PlayerOptionKey.TREBLE, "Treble", tone.Treble),
+                    )
+                    if level is not None
+                )
+        elif supports_uri(self._device, SoundTouchNodes.bassCapabilities.Path):
+            with contextlib.suppress(*SOUNDTOUCH_ERRORS):
+                bass_capabilities = await self._run(self._client.GetBassCapabilities)
+                if bass_capabilities.IsAvailable:
+                    bass = await self._run(self._client.GetBass)
+                    options.append(
+                        PlayerOption(
+                            key=PlayerOptionKey.BASS,
+                            name="Bass",
+                            translation_key=PlayerOptionKey.BASS,
+                            type=PlayerOptionType.INTEGER,
+                            value=int(bass.Actual),
+                            min_value=int(bass_capabilities.Minimum),
+                            max_value=int(bass_capabilities.Maximum),
+                            step=1,
+                        )
+                    )
+        if capabilities and capabilities.IsAudioProductLevelControlsCapable:
+            with contextlib.suppress(*SOUNDTOUCH_ERRORS):
+                levels = await self._run(self._client.GetAudioProductLevelControls)
+                options.extend(
+                    _level_option(key, name, level)
+                    for key, name, level in (
+                        (
+                            PlayerOptionKey.CENTER_LEVEL,
+                            "Center speaker level",
+                            levels.FrontCenterSpeakerLevel,
+                        ),
+                        (
+                            PlayerOptionKey.REAR_SURROUND_LEVEL,
+                            "Rear surround level",
+                            levels.RearSurroundSpeakersLevel,
+                        ),
+                    )
+                    if level is not None
+                )
+        if supports_uri(self._device, SoundTouchNodes.balance.Path):
+            with contextlib.suppress(*SOUNDTOUCH_ERRORS):
+                balance = await self._run(self._client.GetBalance)
+                if balance.IsAvailable:
+                    options.append(
+                        PlayerOption(
+                            key=PlayerOptionKey.BALANCE,
+                            name="Balance",
+                            translation_key=PlayerOptionKey.BALANCE,
+                            type=PlayerOptionType.INTEGER,
+                            value=int(balance.Actual),
+                            min_value=int(balance.Minimum),
+                            max_value=int(balance.Maximum),
+                            step=1,
+                        )
+                    )
+        if capabilities and capabilities.IsAudioDspControlsCapable:
+            with contextlib.suppress(*SOUNDTOUCH_ERRORS):
+                controls = await self._run(self._client.GetAudioDspControls)
+                self._attr_active_sound_mode = controls.AudioMode or None
+                if controls.VideoSyncAudioDelay is not None:
+                    options.append(
+                        PlayerOption(
+                            key=PlayerOptionKey.AUDIO_DELAY,
+                            name="Audio delay",
+                            translation_key=PlayerOptionKey.AUDIO_DELAY,
+                            type=PlayerOptionType.INTEGER,
+                            value=int(controls.VideoSyncAudioDelay),
+                            min_value=AUDIO_DELAY_MIN,
+                            max_value=AUDIO_DELAY_MAX,
+                            step=AUDIO_DELAY_STEP,
+                        )
+                    )
+        if capabilities and capabilities.IsProductCecHdmiControlCapable:
+            with contextlib.suppress(*SOUNDTOUCH_ERRORS):
+                cec = await self._run(self._client.GetProductCecHdmiControl)
+                options.append(
+                    PlayerOption(
+                        key=PlayerOptionKey.HDMI_CEC_MODE,
+                        name="HDMI CEC mode",
+                        translation_key=PlayerOptionKey.HDMI_CEC_MODE,
+                        type=PlayerOptionType.STRING,
+                        value=str(cec.CecMode),
+                        options=[
+                            PlayerOptionEntry(
+                                key=mode.value,
+                                name=mode.name.replace("_", " ").title(),
+                                type=PlayerOptionType.STRING,
+                                value=mode.value,
+                            )
+                            for mode in ProductCecHdmiModes
+                        ],
+                    )
+                )
+        self._attr_options = options
 
-    def _get_sound_modes_list(self) -> list[PlayerSoundMode]:
-        """Return list of available (native) sound modes for this player."""
-        if not self._caps.IsAudioDspControlsCapable:
-            return []
-
-        sound_modes = []
+    async def _refresh_device_presets(self) -> None:
+        """Refresh the presets stored on the speaker."""
         try:
-            audio_dsp_controls = self._client.GetAudioDspControls()
-            available_sound_modes = audio_dsp_controls.SupportedAudioModes.split("|")
-            for mode in available_sound_modes:
-                mode_id = mode
-                mode_name = mode.replace("_", " ").title()
+            preset_list = await self._run(self._client.GetPresetList)
+        except SOUNDTOUCH_ERRORS as err:
+            self.logger.debug("Failed to fetch the presets of %s: %s", self.display_name, err)
+            return
+        self._set_device_presets(preset_list)
 
-                sound_modes.append(PlayerSoundMode(id=mode_id, name=mode_name))
-            self._update_sound_mode(audio_dsp_controls)
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to retrieve sound mode list for player %s: %s", self.player_id, exc
-            )
+    async def _set_tone_control(self, control_name: str, value: int) -> None:
+        """Set the bass or treble of a speaker with tone controls."""
+        controls = await self._command(self._client.GetAudioProductToneControls)
+        getattr(controls, control_name).Value = value
+        await self._command(self._client.SetAudioProductToneControls, controls)
 
-        return sound_modes
+    async def _set_level_control(self, control_name: str, value: int) -> None:
+        """Set the level of the center or rear surround speakers of a home theater speaker."""
+        controls = await self._command(self._client.GetAudioProductLevelControls)
+        getattr(controls, control_name).Value = value
+        await self._command(self._client.SetAudioProductLevelControls, controls)
 
-    def _update_sound_mode(self, sound_mode: AudioDspControls) -> None:
-        """Update audio mode information."""
-        self._attr_active_sound_mode = sound_mode.AudioMode
-        self.update_state()
+    def _set_device_presets(self, preset_list: Any) -> None:
+        """Keep the presets the speaker reported."""
+        self._device_presets = {
+            int(preset.PresetId): preset
+            for preset in (preset_list.Presets if preset_list else None) or []
+            if preset.PresetId is not None
+        }
 
-    def _update_zone_state(self, zone_state: Zone) -> None:
-        """Update zone state information."""
-        if zone_state.MasterDeviceId == self._soundtouchdevice.DeviceId:
-            self._attr_group_members = [member.DeviceId for member in zone_state.Members]
-        else:
+    def _apply_volume(self, volume: Any) -> None:
+        """Take over the volume the speaker reported."""
+        self._attr_volume_level = int(volume.Actual)
+        self._attr_volume_muted = bool(volume.IsMuted)
+
+    def _apply_zone(self, zone: Any) -> None:
+        """Take over the multiroom zone the speaker reported."""
+        if not self._leads_zone(zone):
             self._attr_group_members = []
+            return
+        member_ids = [
+            f"{PROTOCOL_ID_PREFIX}{device_id}"
+            for member in zone.Members
+            if (device_id := normalize_device_id(str(member.DeviceId))) != self.device_id
+        ]
+        self._attr_group_members = [self.protocol_id, *member_ids] if member_ids else []
 
-        self.update_state()
+    def _leads_zone(self, zone: Any) -> bool:
+        """Return whether the speaker is the master of the given zone."""
+        if not zone or not zone.MasterDeviceId or not zone.Members:
+            return False
+        return normalize_device_id(str(zone.MasterDeviceId)) == self.device_id
 
-    def _update_now_playing_info(self, now_playing_status: NowPlayingStatus) -> None:
-        """Update now playing information based on the provided status."""
-        current_media_uri = None
-        current_from_mass = False  # if current media is played from mass
-        if self._attr_current_media:
-            current_media_uri = self._attr_current_media.uri
-        if (
-            now_playing_status.Source == "UPNP"
-            and current_media_uri == now_playing_status.ContentItem.Location
-        ):
-            current_from_mass = True
-        source_id = now_playing_status.Source
-        if now_playing_status.SourceAccount:
-            source_id += f":{now_playing_status.SourceAccount}"
-        media_type = MediaType.UNKNOWN
-        stream_type = now_playing_status.StreamType
-        if stream_type:
-            if "TRACK" in stream_type.upper():
-                media_type = MediaType.TRACK
-            elif "RADIO" in stream_type.upper():
-                media_type = MediaType.RADIO
-
-        if now_playing_status.ContentItem and current_from_mass is False:
-            self._attr_current_media = PlayerMedia(
-                uri=now_playing_status.ContentItem.Location,
-                title=now_playing_status.Track,
-                artist=now_playing_status.Artist,
-                album=now_playing_status.Album,
-                image_url=now_playing_status.ArtUrl,
-                duration=now_playing_status.Duration or None,
-                media_type=media_type,
-            )
-
-        if (
-            current_from_mass is False
-        ):  # if current media is played from mass, do not update source to prevent source switch in mass
-            self._attr_active_source = source_id
-        else:
-            self._attr_active_source = None
-
-        # update elapsed time if media is playing
-        self._attr_elapsed_time = float(now_playing_status.Position) or None
-        self._attr_elapsed_time_last_updated = time.time()
-
-        # update player state
-        play_state = now_playing_status.PlayStatus
-        if play_state and play_state.upper() != "STANDBY":
-            self._attr_powered = True
-            if "PLAY" in play_state.upper():
-                self._attr_playback_state = PlaybackState.PLAYING
-            elif "PAUSE" in play_state.upper():
-                self._attr_playback_state = PlaybackState.PAUSED
-            else:
-                self._attr_playback_state = PlaybackState.IDLE
-        else:
+    def _apply_now_playing(self, status: Any) -> None:
+        """Take over what the speaker reported to play."""
+        content_item = status.ContentItem
+        source = status.Source or (content_item.Source if content_item else None)
+        if source == SOURCE_NOTIFICATION:
+            # an announcement plays: what played before resumes after it
+            return
+        self._now_playing = status
+        if source in (None, SOURCE_STANDBY):
             self._attr_powered = False
             self._attr_playback_state = PlaybackState.IDLE
-
-        self.update_state()
-
-    async def _apply_presets_to_device(self) -> None:
-        """Write all configured presets to the SoundTouch device."""
-        if not hasattr(self, "_client") or self._client is None:
-            self.logger.error("SoundTouch API client not initialized")
+            self._attr_active_source = None
+            self._attr_current_media = None
+            self._ma_media = None
+            self._rebuild_source_list()
             return
-
-        for preset_id in range(1, 7):
-            ma_uri_raw = self.config.get_value(f"preset_{preset_id}_media")
-            if not ma_uri_raw:
+        self._attr_powered = True
+        play_status = status.PlayStatus
+        if play_status in PLAY_STATE_PLAYING:
+            self._attr_playback_state = PlaybackState.PLAYING
+        elif play_status == PLAY_STATE_PAUSED:
+            self._attr_playback_state = PlaybackState.PAUSED
+        else:
+            self._attr_playback_state = PlaybackState.IDLE
+        # the speaker reports a position only for what reports its time
+        if status.Position or status.Duration:
+            self._attr_elapsed_time = float(status.Position)
+            self._attr_elapsed_time_last_updated = time.time()
+        if source == SOURCE_UPNP and self._ma_media is not None:
+            self._attr_active_source = self.protocol_id
+            self._attr_current_media = self._ma_media
+            return
+        if self._ma_media is not None:
+            if time.time() - self._ma_media_started < MA_PLAYBACK_GRACE_PERIOD:
+                # still switching over to the stream Music Assistant handed over
                 return
-            ma_uri: str = str(ma_uri_raw)
-
-            if not ma_uri:
-                self.logger.info("Preset %s has no media configured, skipping", preset_id)
-                continue
-
-            now = int(time.time())
-            media = await self.mass.music.get_item_by_uri(ma_uri)
-
-            preset = Preset(
-                presetId=preset_id,
-                createdOn=now,
-                updatedOn=now,
-                source="DEFAULT",
-                typeValue="uri",
-                location=ma_uri,
-                sourceAccount="",
-                isPresetable=True,
-                name=getattr(media, "title", getattr(media, "name", "")),
-                containerArt=getattr(media, "image_url", None),
-            )
-
-            try:
-                self.logger.info("Writing SoundTouch preset %s: %s", preset_id, ma_uri)
-                await self.mass.loop.run_in_executor(None, self._client.StorePreset, preset)
-            except Exception as err:
-                self.logger.error("Failed to write preset %s: %s", preset_id, err)
-
-    async def _get_current_hdmi_cec_mode(self) -> ProductCecHdmiModes:
-        """Get current HDMI cec mode from device."""
-        hdmi_cec_mode = (None,)
-        try:
-            hdmi_cec_mode = self._client.GetProductCecHdmiControl()
-            hdmi_cec_mode = ProductCecHdmiModes(hdmi_cec_mode.CecMode).value
-            self.config.update({"hdmi_cec_mode": hdmi_cec_mode})
-        except Exception as err:
-            self.logger.warning("Failed to get current hdmi cec mode: %s", err)
-
-        return hdmi_cec_mode
-
-    async def _set_hdmi_cec_mode(self) -> None:
-        """Set HDMI CEC mode on device."""
-        if not self._caps.IsProductCecHdmiControlCapable:
+            self._ma_media = None
+        if source == SOURCE_UPNP and self._attr_playback_state == PlaybackState.IDLE:
+            self._attr_active_source = None
+            self._attr_current_media = None
+            self._rebuild_source_list()
             return
-        try:
-            hdmi_cec_control = ProductCecHdmiControl()
-            hdmi_cec_control.CecMode = self.config.get_value("hdmi_cec_mode")
-            self._client.SetProductCecHdmiControl(hdmi_cec_control)
-        except Exception as err:
-            self.logger.error("Failed to set hdmi cec mode: %s", err)
+        active_source = (
+            source_id(str(source), status.SourceAccount) if source != SOURCE_INVALID else None
+        )
+        self._attr_active_source = active_source
+        self._attr_current_media = _media_from_now_playing(status, str(source), active_source)
+        self._rebuild_source_list()
 
-    async def _handle_preset_button(self, preset_info: Preset) -> None:
-        """Handle preset button press event."""
-        media = await self.mass.music.get_item_by_uri(preset_info.Location)
-        media_item = cast("MediaItemType", media)
-        await self.mass.player_queues.play_media(
-            queue_id=self.player_id,
-            media=media_item,
+    def _rebuild_source_list(self) -> None:
+        """Build the source list from the sources of the speaker and what it plays now."""
+        status = self._now_playing
+        sources: list[PlayerSource] = []
+        for item in self._source_items:
+            if item.Source in NON_SELECTABLE_SOURCES or item.Status != SOURCE_STATUS_READY:
+                continue
+            item_id = source_id(str(item.Source), item.SourceAccount)
+            is_input = item.Source in INPUT_SOURCES
+            player_source = PlayerSource(
+                id=item_id,
+                name=str(item.SourceTitle or item.FriendlyName or item.Source),
+                # services (Spotify, Deezer, ...) are started from their apps, not from here
+                passive=not item.IsLocal,
+                is_input=is_input,
+                can_play_pause=not is_input,
+                can_next_previous=not is_input,
+            )
+            if status is not None and item_id == self._attr_active_source:
+                player_source.can_seek = bool(status.IsSeekSupported)
+                if status.ShuffleSetting:
+                    player_source.can_shuffle = True
+                    player_source.shuffle_enabled = status.ShuffleSetting == SHUFFLE_ON
+                if status.RepeatSetting:
+                    player_source.can_repeat = True
+                    player_source.repeat_mode = _repeat_mode(str(status.RepeatSetting))
+            sources.append(player_source)
+        self._attr_source_list = sources
+
+    def _zone_member(self, protocol_id: str) -> Any:
+        """Return the zone member of the speaker of a protocol of this provider."""
+        protocol = self.provider.get_protocol(protocol_id)
+        if not isinstance(protocol, BoseSoundTouchCustomPlayer):
+            return None
+        return ZoneMember(ipAddress=protocol.ip_address, deviceId=protocol.device_id)
+
+    def _preset_uri(self, preset_id: int) -> str:
+        """Return the Music Assistant URI mapped to a preset button, empty if none."""
+        value = self.get_config_value(preset_media_key(preset_id))
+        return value.strip() if isinstance(value, str) else ""
+
+    def _set_config_value(self, key: str, value: str) -> None:
+        """Store a value in the config of this protocol."""
+        self.mass.config.set_protocol_value(self.protocol_id, key, value)
+
+    async def _sync_presets_to_device(self) -> None:
+        """Write every preset mapped to Music Assistant content that the speaker lacks."""
+        for preset_id in PRESET_IDS:
+            uri = self._preset_uri(preset_id)
+            if not uri:
+                continue
+            stored = self._device_presets.get(preset_id)
+            if stored is not None and stored.Location == uri:
+                continue
+            await self._store_preset_on_device(preset_id, uri)
+
+    async def _store_preset_on_device(self, preset_id: int, uri: str) -> None:
+        """
+        Store a Music Assistant item as a preset on the speaker, so it shows its name.
+
+        :param preset_id: The number of the preset button (1-6).
+        :param uri: The Music Assistant URI of the item.
+        """
+        try:
+            item = await self.mass.music.get_item_by_uri(uri)
+        except MusicAssistantError as err:
+            self.logger.warning("Preset %s of %s: %s not found", preset_id, self.display_name, uri)
+            raise MediaNotFoundError(
+                f"{uri} not found",
+                translation_key="preset_media_not_found",
+                translation_owner=self.translation_owner,
+                translation_args=[uri],
+            ) from err
+        image_url = None
+        if not isinstance(item, BrowseFolder):
+            image_url = await self.mass.metadata.get_image_url_for_item(item)
+        now = int(time.time())
+        preset = Preset(
+            presetId=preset_id,
+            createdOn=now,
+            updatedOn=now,
+            source=DEVICE_PRESET_SOURCE,
+            typeValue=DEVICE_PRESET_TYPE,
+            location=uri,
+            sourceAccount="",
+            isPresetable=True,
+            name=item.name,
+            containerArt=image_url,
+        )
+        self.logger.info("Storing preset %s on %s: %s", preset_id, self.display_name, uri)
+        self._set_device_presets(await self._command(self._client.StorePreset, preset))
+
+    async def _handle_preset_pressed(self, preset_id: int) -> None:
+        """Play the Music Assistant content mapped to a pressed preset button."""
+        uri = self._preset_uri(preset_id)
+        if not uri or (player := self.player) is None:
+            # no mapping: the speaker plays its own preset
+            return
+        self.logger.info("Preset %s pressed on %s, playing %s", preset_id, self.display_name, uri)
+        try:
+            await self.mass.player_queues.play_media(
+                queue_id=player.synced_to or player.player_id, media=uri
+            )
+        except MusicAssistantError as err:
+            self.logger.error("Unable to play preset %s (%s): %s", preset_id, uri, err)
+
+    async def _run_preset_search(self) -> list[ConfigEntry] | ConfigActionResult:
+        """Search Music Assistant with the stored search fields of the preset search."""
+        media_type = preset_media_type(self.get_config_value(CONF_PRESET_SEARCH_MEDIA_TYPE))
+        query = str(self.get_config_value(CONF_PRESET_SEARCH_QUERY) or "")
+        self._preset_search_results = await search_preset_media(self.mass, media_type, query)
+        self._set_config_value(CONF_PRESET_SEARCH_RESULT, "")
+        self._set_config_value(CONF_PRESET_SEARCH_TARGET, "")
+        if not self._preset_search_results:
+            return ConfigActionResult(translation_key="preset_search_no_results")
+        return await self.get_config_entries()
+
+    async def _assign_preset_search_result(self) -> list[ConfigEntry] | ConfigActionResult:
+        """Map the selected search result to the selected preset button."""
+        selected = str(self.get_config_value(CONF_PRESET_SEARCH_RESULT) or "")
+        target = str(self.get_config_value(CONF_PRESET_SEARCH_TARGET) or "")
+        if not selected or not target.isdigit() or int(target) not in PRESET_IDS:
+            return ConfigActionResult(translation_key="preset_assign_incomplete")
+        preset_id = int(target)
+        await self._store_preset_on_device(preset_id, selected)
+        self._set_config_value(preset_media_key(preset_id), selected)
+        self._preset_search_results = []
+        for key in (CONF_PRESET_SEARCH_QUERY, CONF_PRESET_SEARCH_RESULT, CONF_PRESET_SEARCH_TARGET):
+            self._set_config_value(key, "")
+        return await self.get_config_entries()
+
+    def _preset_search_config_entries(self) -> list[ConfigEntry]:
+        """Return the entries of the search that maps Music Assistant content to a preset."""
+        results = self._preset_search_results
+        return [
+            ConfigEntry(
+                key=CONF_PRESET_SEARCH_MEDIA_TYPE,
+                type=ConfigEntryType.STRING,
+                required=False,
+                default_value=DEFAULT_PRESET_MEDIA_TYPE.value,
+                options=[
+                    ConfigValueOption(value=media_type.value)
+                    for media_type in PRESET_SEARCHABLE_MEDIA_TYPES
+                ],
+                category=CATEGORY_PRESET_SEARCH,
+                immediate_apply=True,
+            ),
+            ConfigEntry(
+                key=CONF_PRESET_SEARCH_QUERY,
+                type=ConfigEntryType.STRING,
+                required=False,
+                default_value="",
+                category=CATEGORY_PRESET_SEARCH,
+                immediate_apply=True,
+            ),
+            ConfigEntry(
+                key="preset_do_search",
+                type=ConfigEntryType.ACTION,
+                action=ACTION_PRESET_SEARCH,
+                category=CATEGORY_PRESET_SEARCH,
+            ),
+            ConfigEntry(
+                key=CONF_PRESET_SEARCH_RESULT,
+                type=ConfigEntryType.STRING,
+                required=False,
+                default_value="",
+                options=results,
+                category=CATEGORY_PRESET_SEARCH,
+                immediate_apply=True,
+                hidden=not results,
+            ),
+            ConfigEntry(
+                key=CONF_PRESET_SEARCH_TARGET,
+                type=ConfigEntryType.STRING,
+                required=False,
+                default_value="",
+                options=[ConfigValueOption(value=str(preset_id)) for preset_id in PRESET_IDS],
+                category=CATEGORY_PRESET_SEARCH,
+                immediate_apply=True,
+                hidden=not results,
+            ),
+            ConfigEntry(
+                key="preset_do_assign",
+                type=ConfigEntryType.ACTION,
+                action=ACTION_PRESET_ASSIGN,
+                category=CATEGORY_PRESET_SEARCH,
+                hidden=not results,
+            ),
+        ]
+
+    def _preset_config_entries(self) -> list[ConfigEntry]:
+        """Return the entries holding the Music Assistant content of every preset button."""
+        entries: list[ConfigEntry] = []
+        for preset_id in PRESET_IDS:
+            stored = self._device_presets.get(preset_id)
+            stored_name = str(stored.Name) if stored is not None and stored.Name else ""
+            entries.append(
+                ConfigEntry(
+                    key=preset_media_key(preset_id),
+                    type=ConfigEntryType.STRING,
+                    translation_key="preset_media_stored" if stored_name else "preset_media",
+                    translation_params=[str(preset_id), stored_name],
+                    required=False,
+                    default_value="",
+                    category=CATEGORY_PRESETS,
+                )
+            )
+        return entries
+
+    def _start_websocket(self) -> None:
+        """Start following the notifications of the speaker, if it sends any."""
+        if not (self._capabilities and self._capabilities.IsWebSocketApiProxyCapable):
+            return
+        self._stop_websocket()
+        generation = self._websocket_generation
+        websocket = SoundTouchWebSocket(self._client, pingInterval=WEBSOCKET_PING_INTERVAL)
+        for category in WEBSOCKET_CATEGORIES:
+            websocket.AddListener(
+                category, partial(self._on_websocket_event, generation, category.value)
+            )
+        self._websocket = websocket
+        # runs in a thread of its own
+        websocket.StartNotification()
+        self.logger.debug("Following the notifications of %s", self.display_name)
+
+    def _stop_websocket(self) -> None:
+        """Stop following the notifications of the speaker."""
+        # events of the stopped websocket that are still on their way are ignored
+        self._websocket_generation += 1
+        self._websocket_connected = False
+        websocket, self._websocket = self._websocket, None
+        if websocket is not None:
+            websocket.ClearListeners()
+            self.mass.loop.run_in_executor(None, _close_websocket, websocket)
+
+    def _on_websocket_event(self, generation: int, category: str, client: Any, event: Any) -> None:
+        """Hand a notification of the speaker over to the event loop (websocket thread)."""
+        self.mass.loop.call_soon_threadsafe(
+            self._handle_websocket_event, generation, category, event
         )
 
-    async def _initialize_websocket(self) -> None:
-        """Initialize websocket connection to receive real-time updates from the device."""
-        if not self._ws_supported:
+    def _handle_websocket_event(self, generation: int, category: str, event: Any) -> None:
+        """Handle a notification of the speaker."""
+        if generation != self._websocket_generation:
             return
-
+        if category == SoundTouchNotifyCategorys.WebSocketOpen.value:
+            self._websocket_connected = True
+            return
+        if category in (
+            SoundTouchNotifyCategorys.WebSocketClose.value,
+            SoundTouchNotifyCategorys.WebSocketError.value,
+        ):
+            self._handle_websocket_lost(event)
+            return
+        if not isinstance(event, Element):
+            return
+        payload = event[0] if len(event) else None
         try:
-            self._socket = SoundTouchWebSocket(self._client, pingInterval=60)
-            self._socket.AddListener(SoundTouchNotifyCategorys.WebSocketClose, self._on_ws_close)
-            self._socket.AddListener(SoundTouchNotifyCategorys.WebSocketError, self._on_ws_error)
-            self._socket.AddListener(
-                SoundTouchNotifyCategorys.audiodspcontrols, self._on_audio_dsp_controls_updated
-            )
-            self._socket.AddListener(
-                SoundTouchNotifyCategorys.nowSelectionUpdated, self._on_now_selection_updated
-            )
-            self._socket.AddListener(
-                SoundTouchNotifyCategorys.nowPlayingUpdated, self._on_now_playing_updated
-            )
-            self._socket.AddListener(
-                SoundTouchNotifyCategorys.volumeUpdated, self._on_volume_updated
-            )
-            self._socket.AddListener(SoundTouchNotifyCategorys.zoneUpdated, self._on_zone_updated)
-            self._socket.AddListener(
-                SoundTouchNotifyCategorys.productcechdmicontrol, self._on_product_hdmi_updated
-            )
-            self._socket.AddListener(
-                SoundTouchNotifyCategorys.nowPlayingUpdated, self._on_now_playing_updated
-            )
-            self._socket.AddListener(
-                SoundTouchNotifyCategorys.volumeUpdated, self._on_volume_updated
-            )
-            self._socket.AddListener(SoundTouchNotifyCategorys.zoneUpdated, self._on_zone_updated)
-            self._socket.StartNotification()
-            self.logger.debug("WebSocket connection established for player %s", self.player_id)
-            self._connected = True
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to establish WebSocket connection for player %s: %s", self.player_id, exc
+            self._handle_update(category, payload)
+        except NOTIFICATION_ERRORS as err:
+            self.logger.debug(
+                "Failed to handle %s notification of %s: %s", category, self.display_name, err
             )
 
-    def _on_ws_close(self, client: SoundTouchClient, ex: Exception) -> None:
-        """Handle websocket close event."""
-        self._attr_available = False
-        self._connected = False
-        self.update_state()
-
-    def _on_ws_error(self, client: SoundTouchClient, ex: Exception) -> None:
-        """Handle websocket error event."""
-        self._attr_available = False
-        self._connected = False
-        self.update_state()
-
-    def _on_audio_dsp_controls_updated(self, client: SoundTouchClient, args: list[Element]) -> None:
-        """Handle audio dsp controls event."""
-        try:
-            audio_dsp_controls = AudioDspControls(root=args[0])
-
-            self.mass.loop.call_soon_threadsafe(self._update_sound_mode, audio_dsp_controls)
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to parse volume information from WebSocket notification for player %s: %s",
-                self.player_id,
-                exc,
-            )
-
-    def _on_now_selection_updated(self, client: SoundTouchClient, args: list[Element]) -> None:
-        """Handle websocket nowSelection event."""
-        # play preset on preset notification
-        if getattr(args[0], "tag", None) == "preset":
-            preset_info = Preset(root=args[0])
-            self.mass.loop.call_soon_threadsafe(
-                asyncio.create_task, self._handle_preset_button(preset_info)
-            )
-
-    def _on_now_playing_updated(self, client: SoundTouchClient, args: list[Element]) -> None:
-        """Handle websocket nowPlaying event."""
-        try:
-            now_playing_status = NowPlayingStatus(root=args[0])
-            self.mass.loop.call_soon_threadsafe(self._update_now_playing_info, now_playing_status)
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to parse now playing status from WebSocket notification for player %s: %s",
-                self.player_id,
-                exc,
-            )
-
-    def _on_volume_updated(self, client: SoundTouchClient, args: list[Element]) -> None:
-        """Handle websocket volume event."""
-        try:
-            volume_info = Volume(root=args[0])
-
-            def _update_volume() -> None:
-                self._attr_volume_level = getattr(volume_info, "Actual", None)
-                self._attr_volume_muted = getattr(volume_info, "IsMuted", None)
+    def _handle_update(self, category: str, payload: Element | None) -> None:
+        """Take over an update notification of the speaker."""
+        match category:
+            case "nowPlayingUpdated" if payload is not None:
+                self._apply_now_playing(NowPlayingStatus(root=payload))
                 self.update_state()
+            case "volumeUpdated" if payload is not None:
+                self._apply_volume(Volume(root=payload))
+                self.update_state()
+            case "zoneUpdated":
+                self._apply_zone(Zone(root=payload) if payload is not None else None)
+                self.update_state()
+            case "nowSelectionUpdated" if payload is not None and payload.tag == "preset":
+                preset = Preset(root=payload)
+                if preset.PresetId is not None:
+                    self.mass.create_task(self._handle_preset_pressed(int(preset.PresetId)))
+            case "sourcesUpdated":
+                self._schedule_refresh("sources", self._refresh_sources)
+            case "presetsUpdated":
+                self._schedule_refresh("presets", self._refresh_device_presets)
+            case "audiodspcontrols":
+                if payload is not None:
+                    self._attr_active_sound_mode = AudioDspControls(root=payload).AudioMode or None
+                    self.update_state()
+                self._schedule_refresh("options", self._refresh_options)
+            case _ if category in OPTION_REFRESH_CATEGORIES:
+                self._schedule_refresh("options", self._refresh_options)
 
-            self.mass.loop.call_soon_threadsafe(_update_volume)
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to parse volume information from WebSocket notification for player %s: %s",
-                self.player_id,
-                exc,
-            )
+    def _schedule_refresh(self, name: str, refresh: Callable[[], Any]) -> None:
+        """Run a refresh of the speaker in the background and publish what it found."""
 
-    def _on_zone_updated(self, client: SoundTouchClient, args: list[Element]) -> None:
-        """Handle websocket zone event."""
-        try:
-            zone_state = Zone(root=args[0])
-            self.mass.loop.call_soon_threadsafe(self._update_zone_state, zone_state)
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to parse zone information from WebSocket notification for player %s: %s",
-                self.player_id,
-                exc,
-            )
+        async def _refresh_and_publish() -> None:
+            await refresh()
+            self.update_state()
 
-    def _on_product_hdmi_updated(self, client: SoundTouchClient, args: list[Element]) -> None:
-        """Handle websocket product hdmi event."""
-        try:
-            hdmi_cec_state = ProductCecHdmiControl(root=args[0])
-            self.mass.loop.call_soon_threadsafe(
-                self.config.update, {"hdmi_cec_mode": hdmi_cec_state.CecMode}
-            )
-        except Exception as exc:
-            self.logger.warning(
-                "Failed to parse producthdmi information from WebSocket notification for player %s: %s",
-                self.player_id,
-                exc,
-            )
+        self.mass.create_task(
+            _refresh_and_publish, task_id=f"{self.protocol_id}_refresh_{name}", abort_existing=True
+        )
+
+    def _handle_websocket_lost(self, reason: Any) -> None:
+        """Handle the notification channel of the speaker closing or failing."""
+        self.logger.debug("Notifications of %s stopped: %s", self.display_name, reason)
+        self._stop_websocket()
+        # do not reopen a channel that fails right away in a tight loop
+        self._websocket_retry_after = time.time() + POLL_INTERVAL_CONNECTED
+        # find out right away whether the speaker went away or only its notification channel
+        self.mass.create_task(self.poll, task_id=f"{self.protocol_id}_poll")
+
+
+def _close_websocket(websocket: SoundTouchWebSocket) -> None:
+    """Close a notification channel, which can block on a speaker that went away."""
+    with contextlib.suppress(Exception):
+        websocket.StopNotification()
+
+
+def _level_option(key: PlayerOptionKey, name: str, level: Any) -> PlayerOption:
+    """Return the player option of a tone or level control of the speaker."""
+    return PlayerOption(
+        key=key,
+        name=name,
+        translation_key=key,
+        type=PlayerOptionType.INTEGER,
+        value=int(level.Value),
+        min_value=int(level.MinValue),
+        max_value=int(level.MaxValue),
+        step=int(level.Step or 1),
+    )
+
+
+def _repeat_mode(repeat_setting: str) -> RepeatMode:
+    """Return the repeat mode of a repeat setting the speaker reported."""
+    if repeat_setting == REPEAT_ONE:
+        return RepeatMode.ONE
+    if repeat_setting == REPEAT_ALL:
+        return RepeatMode.ALL
+    return RepeatMode.OFF
+
+
+def _media_from_now_playing(
+    status: NowPlayingStatus, source: str, active_source: str | None
+) -> PlayerMedia | None:
+    """Return the media a source of the speaker plays, None when it reports none."""
+    content_item = status.ContentItem
+    title = status.Track or status.StationName or (content_item.Name if content_item else None)
+    if not (title or status.Artist or status.Album):
+        return None
+    stream_type = str(status.StreamType or "").upper()
+    if "RADIO" in stream_type:
+        media_type = MediaType.RADIO
+    elif "TRACK" in stream_type:
+        media_type = MediaType.TRACK
+    else:
+        media_type = MediaType.UNKNOWN
+    location = content_item.Location if content_item else None
+    return PlayerMedia(
+        uri=str(location or f"soundtouch://{source}"),
+        media_type=media_type,
+        title=title,
+        artist=status.Artist,
+        album=status.Album,
+        image_url=status.ArtUrl or status.ContainerArtUrl,
+        duration=int(status.Duration) if status.Duration else None,
+        source_id=active_source,
+    )
