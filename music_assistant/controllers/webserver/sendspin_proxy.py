@@ -12,24 +12,27 @@ import asyncio
 import contextlib
 import json
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
-from aiohttp import ClientConnectorError, WSMsgType, web
+import aiohttp
+from aiohttp import ClientConnectorError, WSMessage, WSMsgType, web
 
 from music_assistant.constants import MASS_LOGGER_NAME
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
+    INGRESS_CLIENT_KEY,
     get_authenticated_user,
-    is_request_from_ingress,
+    is_request_from_ingress_proxy,
 )
-from music_assistant.helpers.util import format_ip_for_url
 
 if TYPE_CHECKING:
-    import aiohttp
     from music_assistant_models.auth import User
 
     from music_assistant.controllers.webserver import WebserverController
 
 LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.sendspin_proxy")
+
+# How long a client gets to send its auth message
+AUTH_TIMEOUT: Final = 10
 
 
 class SendspinProxyHandler:
@@ -45,27 +48,19 @@ class SendspinProxyHandler:
         self.mass = webserver.mass
         self.logger = LOGGER
 
-    @property
-    def internal_sendspin_url(self) -> str:
-        """Return the internal sendspin URL for connecting to the internal Sendspin server."""
-        # Connect via localhost since the proxy and Sendspin server run in the same process
-        # If the server binds to 0.0.0.0 (all interfaces), use localhost for efficiency
-        # Otherwise use the actual bind IP in case it's configured to a specific interface
-        bind_ip = self.mass.streams.bind_ip
-        if bind_ip == "0.0.0.0":
-            # Use IPv6 loopback if publish_ip is IPv6 (indicates IPv6-only host)
-            publish_ip = str(self.mass.streams.publish_ip)
-            connect_ip = "::1" if ":" in publish_ip else "127.0.0.1"
-        else:
-            connect_ip = bind_ip
-        return f"ws://{format_ip_for_url(connect_ip)}:8927/sendspin"
-
     async def handle_sendspin_proxy(self, request: web.Request) -> web.WebSocketResponse:
         """
         Handle incoming WebSocket connection and proxy to internal Sendspin server.
 
         Authentication is required as the first message. The client must send:
         {"type": "auth", "token": "<access_token>"}
+        and may add "client_id": "<web player id>" to announce its web player.
+
+        Home Assistant Ingress authenticates the request itself, so an Ingress client
+        sends no token and only needs the auth message to announce its web player:
+        {"type": "auth", "client_id": "<web player id>", "ingress_client_key": "<key>"},
+        with the same key it passes as ingress_client_key query parameter on its API
+        websocket. Either auth message is answered with {"type": "auth_ok"}.
 
         After successful authentication, all messages are proxied bidirectionally.
 
@@ -77,8 +72,9 @@ class SendspinProxyHandler:
 
         self.logger.debug("Sendspin proxy connection from %s", request.remote)
 
+        pending_msg: WSMessage | None = None
         # Check for ingress authentication (HA handles auth via headers)
-        if is_request_from_ingress(request):
+        if is_request_from_ingress_proxy(request):
             user = await get_authenticated_user(request)
             if not user:
                 self.logger.warning(
@@ -87,6 +83,9 @@ class SendspinProxyHandler:
                 await wsock.close(code=4001, message=b"Ingress authentication failed")
                 return wsock
             self.logger.debug("Sendspin proxy authenticated via ingress: %s", user.username)
+            pending_msg = await self._receive_ingress_auth(wsock, request)
+            if wsock.closed:
+                return wsock
         else:
             # Regular auth via first message
             try:
@@ -108,20 +107,19 @@ class SendspinProxyHandler:
         try:
             internal_ws = None
             for attempt in range(5):
-                try:
-                    internal_ws = await self.mass.http_session.ws_connect(
-                        self.internal_sendspin_url
-                    )
-                    break
-                except ClientConnectorError:
-                    if attempt < 4:
-                        await asyncio.sleep(0.5 * (attempt + 1))
-                        continue
-                    self.logger.exception("Failed to connect to internal Sendspin server")
-                    await wsock.close(code=1011, message=b"Internal server error")
-                    return wsock
+                if (sendspin_url := self.webserver.internal_sendspin_url) is not None:
+                    try:
+                        internal_ws = await self.mass.http_session.ws_connect(sendspin_url)
+                        break
+                    except ClientConnectorError:
+                        if attempt == 4:
+                            self.logger.exception("Failed to connect to internal Sendspin server")
+                            await wsock.close(code=1011, message=b"Internal server error")
+                            return wsock
+                if attempt < 4:
+                    await asyncio.sleep(0.5 * (attempt + 1))
             if internal_ws is None:
-                raise RuntimeError("Retry loop exited without connecting or returning")
+                raise RuntimeError("No Sendspin provider is loaded")  # noqa: TRY301 - handled by except below
         except Exception:
             self.logger.exception("Failed to connect to internal Sendspin server")
             await wsock.close(code=1011, message=b"Internal server error")
@@ -129,7 +127,7 @@ class SendspinProxyHandler:
         self.logger.debug("Sendspin proxy authenticated and connected for %s", request.remote)
 
         try:
-            await self._proxy_messages(wsock, internal_ws)
+            await self._proxy_messages(wsock, internal_ws, pending_msg)
         finally:
             if not internal_ws.closed:
                 await internal_ws.close()
@@ -145,7 +143,7 @@ class SendspinProxyHandler:
         :param wsock: The client WebSocket connection.
         :return: The authenticated user, or None if authentication failed.
         """
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(AUTH_TIMEOUT):
             msg = await wsock.receive()
 
         if msg.type != WSMsgType.TEXT:
@@ -172,63 +170,143 @@ class SendspinProxyHandler:
             await wsock.close(code=4001, message=b"Invalid or expired token")
             return None
 
-        # Set the sendspin player_id on the user's websocket client(s)
+        # Set the sendspin player_id on this session's websocket client(s)
         # This allows the player controller to auto-whitelist this (web)player
         # without modifying the user's player_filter list
         client_id = auth_data.get("client_id")
         if client_id:
-            self.webserver.set_sendspin_player_for_user(user.user_id, client_id)
-            self.logger.debug("Registered sendspin player %s for user %s", client_id, user.username)
+            self.webserver.set_sendspin_player_for_token(token, client_id)
+            self.logger.debug(
+                "Registered sendspin player %s for a session of user %s",
+                client_id,
+                user.username,
+            )
 
         self.logger.debug("Sendspin proxy authenticated user: %s", user.username)
         await wsock.send_str('{"type": "auth_ok"}')
         return user
 
+    async def _receive_ingress_auth(
+        self, wsock: web.WebSocketResponse, request: web.Request
+    ) -> WSMessage | None:
+        """
+        Wait for the optional auth message of an Ingress client.
+
+        A client that does not announce its web player starts with its first Sendspin
+        message instead.
+
+        :param wsock: The client WebSocket connection.
+        :param request: The incoming HTTP request.
+        :return: The first message of the client when it is not an auth message, so it can
+            still be forwarded, otherwise None.
+        """
+        try:
+            msg = await wsock.receive(timeout=AUTH_TIMEOUT)
+        except TimeoutError:
+            return None
+        if msg.type == WSMsgType.BINARY:
+            return msg
+        if msg.type != WSMsgType.TEXT:
+            return None
+        try:
+            auth_data = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return msg
+        if not isinstance(auth_data, dict) or auth_data.get("type") != "auth":
+            return msg
+
+        client_id = auth_data.get("client_id")
+        client_key = auth_data.get(INGRESS_CLIENT_KEY)
+        ha_user_id = request.headers.get("X-Remote-User-ID")
+        if client_id and client_key and ha_user_id:
+            self.webserver.set_sendspin_player_for_ingress_client(ha_user_id, client_key, client_id)
+        await wsock.send_str('{"type": "auth_ok"}')
+        return None
+
     async def _proxy_messages(
         self,
         client_ws: web.WebSocketResponse,
         internal_ws: aiohttp.ClientWebSocketResponse,
+        pending_msg: WSMessage | None = None,
     ) -> None:
         """
         Proxy messages bidirectionally between client and internal Sendspin server.
 
         :param client_ws: The client WebSocket connection.
         :param internal_ws: The internal Sendspin server WebSocket connection.
+        :param pending_msg: A client message received before proxying started, sent first.
         """
         client_to_internal = asyncio.create_task(
-            self._forward_client_to_internal(client_ws, internal_ws)
+            self._forward_client_to_internal(client_ws, internal_ws, pending_msg)
         )
         internal_to_client = asyncio.create_task(
             self._forward_internal_to_client(client_ws, internal_ws)
         )
 
-        _done, pending = await asyncio.wait(
+        done, pending = await asyncio.wait(
             [client_to_internal, internal_to_client],
             return_when=asyncio.FIRST_COMPLETED,
         )
 
         for task in pending:
             task.cancel()
+        peer_results = await asyncio.gather(*pending, return_exceptions=True)
+
+        # collect everything first so cleanup failures cannot mask the primary error
+        unexpected: list[BaseException] = []
+        for task in done:
             with contextlib.suppress(asyncio.CancelledError):
-                await task
+                if exc := task.exception():
+                    self._collect_proxy_exception(exc, unexpected)
+        for result in peer_results:
+            if isinstance(result, BaseException):
+                self._collect_proxy_exception(result, unexpected)
+        if not unexpected:
+            return
+        for extra in unexpected[1:]:
+            self.logger.warning(
+                "Additional Sendspin proxy error while forwarding: %s",
+                extra,
+            )
+        raise unexpected[0]
+
+    def _collect_proxy_exception(
+        self,
+        exc: BaseException,
+        unexpected: list[BaseException],
+    ) -> None:
+        """Log expected transport disconnects; collect anything else."""
+        if isinstance(exc, asyncio.CancelledError):
+            return
+        if isinstance(
+            exc,
+            (ConnectionError, aiohttp.ClientError, asyncio.IncompleteReadError, EOFError),
+        ):
+            self.logger.debug("Sendspin proxy connection closed while forwarding: %s", exc)
+            return
+        unexpected.append(exc)
 
     async def _forward_client_to_internal(
         self,
         client_ws: web.WebSocketResponse,
         internal_ws: aiohttp.ClientWebSocketResponse,
+        pending_msg: WSMessage | None,
     ) -> None:
         """
         Forward messages from client to internal Sendspin server.
 
         :param client_ws: The client WebSocket connection.
         :param internal_ws: The internal Sendspin server WebSocket connection.
+        :param pending_msg: A client message received before proxying started, sent first.
         """
+        if pending_msg is not None:
+            await self._forward_message(pending_msg, internal_ws)
         async for msg in client_ws:
-            if msg.type == WSMsgType.TEXT:
-                await internal_ws.send_str(msg.data)
-            elif msg.type == WSMsgType.BINARY:
-                await internal_ws.send_bytes(msg.data)
+            if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                await self._forward_message(msg, internal_ws)
             elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                if msg.type == WSMsgType.ERROR:
+                    self.logger.debug("Sendspin proxy client transport error: %s", msg.data)
                 break
 
     async def _forward_internal_to_client(
@@ -248,4 +326,20 @@ class SendspinProxyHandler:
             elif msg.type == WSMsgType.BINARY:
                 await client_ws.send_bytes(msg.data)
             elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                if msg.type == WSMsgType.ERROR:
+                    self.logger.debug("Sendspin proxy internal transport error: %s", msg.data)
                 break
+
+    async def _forward_message(
+        self, msg: WSMessage, internal_ws: aiohttp.ClientWebSocketResponse
+    ) -> None:
+        """
+        Forward a text or binary client message to the internal Sendspin server.
+
+        :param msg: The client message.
+        :param internal_ws: The internal Sendspin server WebSocket connection.
+        """
+        if msg.type == WSMsgType.TEXT:
+            await internal_ws.send_str(msg.data)
+        else:
+            await internal_ws.send_bytes(msg.data)

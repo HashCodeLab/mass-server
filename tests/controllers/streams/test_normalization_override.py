@@ -53,6 +53,7 @@ def audio(monkeypatch: pytest.MonkeyPatch) -> tuple[StreamsAudio, dict[str, list
         """AudioBuffer test double: records the filter_params, yields no audio."""
 
         has_error = False
+        pcm_format = PCM_FORMAT
 
         @classmethod
         async def get_buffer(cls, **_kwargs: Any) -> _FakeBuffer:
@@ -63,7 +64,9 @@ def audio(monkeypatch: pytest.MonkeyPatch) -> tuple[StreamsAudio, dict[str, list
             output_format: AudioFormat,
             seek_position_ms: int = 0,
             filter_params: list[str] | None = None,
+            exact_seek: bool = False,
         ) -> AsyncGenerator[bytes]:
+            del output_format, seek_position_ms, exact_seek
             captured["filter_params"] = filter_params or []
             empty: tuple[bytes, ...] = ()
             for chunk in empty:
@@ -82,8 +85,9 @@ def audio(monkeypatch: pytest.MonkeyPatch) -> tuple[StreamsAudio, dict[str, list
     mass.streams.audio_analysis.get_audio_analysis = AsyncMock(
         return_value=SimpleNamespace(loudness_integrated=MEASURED_LOUDNESS, loudness_album=None)
     )
-    mass.config.get_core_config = AsyncMock(return_value=MagicMock())
+    mass.streams.config.get_value.return_value = VolumeNormalizationMode.FALLBACK_DYNAMIC.value
     mass.config.get_player_config = AsyncMock(return_value=MagicMock())
+    mass.player_queues.queue_data_or_none.return_value = None
     return controller, captured
 
 
@@ -97,7 +101,7 @@ def _make_queue_item() -> MagicMock:
     streamdetails.queue_id = "queue_1"
     streamdetails.target_loudness = TARGET_LOUDNESS
     streamdetails.loudness = None
-    queue_item = MagicMock()
+    queue_item = MagicMock(userid=None)
     queue_item.media_type = MediaType.TRACK
     queue_item.streamdetails = streamdetails
     queue_item.name = "Track B"
@@ -131,7 +135,7 @@ async def test_dynamic_override_forces_loudnorm_and_ignores_measurement(
     # the just-in-time hydration / re-evaluation is skipped entirely
     mass = cast("MagicMock", controller.mass)
     mass.streams.audio_analysis.get_audio_analysis.assert_not_called()
-    mass.config.get_core_config.assert_not_called()
+    mass.streams.config.get_value.assert_not_called()
 
 
 @pytest.mark.asyncio

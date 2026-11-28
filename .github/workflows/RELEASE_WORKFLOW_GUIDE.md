@@ -1,210 +1,227 @@
 # Release Workflow Guide
 
-This document explains how to use the new release workflow for Music Assistant.
+The server release workflows publish one verified source commit as an immutable GitHub
+release and an exact multi-architecture GHCR image before changing any rolling channel.
+The server package is attached to GitHub releases only; it is not published to PyPI.
 
-## Overview
+## Release channels
 
-The release workflow has been completely reworked to **create releases** rather than being triggered by them. This gives you more control over the release process and ensures consistency across different release channels.
+| Channel | Source branch | Version format | GitHub release |
+|---|---|---|---|
+| Stable | `stable` | `X.Y.Z` | Release |
+| RC | `stable` | `X.Y.ZrcN` | Prerelease |
+| Beta | `dev` | `X.Y.ZbN` | Prerelease |
+| Nightly | `dev` | `X.Y.Z.devN` | Prerelease |
 
-## How to Create a Release
+Auto-release checks out the channel branch explicitly and captures its full commit SHA.
+That `source_sha` is passed to the reusable release workflow and remains the source for
+tests, release notes, package contents, the Git tag, the exact container image, and
+frontend-version extraction even if the branch advances during the run.
 
-1. Go to the **Actions** tab in GitHub
-2. Select the **"Create Release"** workflow
-3. Click **"Run workflow"**
-4. Fill in the required inputs:
-   - **Version number**: Enter the version in the appropriate format (see below)
-   - **Release channel**: Select from `stable`, `beta`, or `nightly`
-5. Click **"Run workflow"** to start the release process
+Automatic versions come from Git tags, not release records. The workflow validates the
+previous channel tag's relationship to `source_sha` and counts its Git commit range.
+Deleted release records therefore cannot make a tag/version reusable. Stable automatic
+releases continue to increment the patch component only. A stable auto-release fails
+early while an RC newer than the latest stable tag exists; dispatch the next stable
+release manually via the Create Release workflow instead. Nightlies require at least two
+commits after the previous nightly tag.
 
-## Version Format Requirements
+## Publishing sequence
 
-The workflow validates version numbers based on the selected channel:
+Only one release workflow runs at a time, and queued runs are never cancelled.
 
-### Stable Channel
-- **Format**: `X.Y.Z` (e.g., `2.1.0`, `2.1.1`)
-- **Examples**:
-  - ✅ `2.1.0`
-  - ✅ `1.5.3`
-  - ❌ `2.1.0.b1` (beta suffix not allowed for stable)
+1. Resolve the channel branch and exact `source_sha`.
+2. Require the repository's immutable-release setting using a short-lived GitHub App
+   token with Administration read access.
+3. If the version is not already published, run the full test workflow against
+   `source_sha`.
+4. Record which providers are new in the release line (`new-providers`: those the newest
+   stable release of an earlier line lacks; the Marketplace suggests them, and a failure
+   only leaves that list empty). Build the source distribution, then provision the app
+   secrets and build the wheel, or recover the exact two verified assets from a matching
+   draft. `verify-app-secrets` then requires the secrets bundle in the wheel and its
+   absence from the source distribution; a draft that fails this check needs its assets
+   deleted to be rebuilt.
+5. Create an annotated exact tag with `github-actions[bot]`, then create or update only a
+   draft whose version, tag, and target SHA match. Replace incomplete draft assets, then
+   verify both asset names, sizes, upload state, and SHA-256 digests.
+6. Build and push only `ghcr.io/music-assistant/server:$VERSION`. The image index must
+   contain `linux/amd64` and `linux/arm64`, identify `source_sha` and the wheel digest,
+   and produce one captured OCI digest. An existing exact tag is verified and never
+   overwritten. When the source flags unsupported installations
+   (`music_assistant/helpers/build_info.py`), the `linux/amd64` image is then run without
+   starting the server, and `verify-build-info` requires that it reports the official
+   build of this version, `source_sha` and wheel digest; otherwise every install of the
+   release would show the unsupported installation warning.
+7. Revalidate the draft, recheck the immutable-release setting, and publish once.
+8. Require an immutable release, the tag at `source_sha`, matching release assets,
+   successful release and asset attestations, and the same exact OCI digest.
+9. Promote that digest without rebuilding to the channel aliases:
+   - Stable: `X.Y`, `X`, `stable`, `latest`
+   - RC and beta: `beta`
+   - Nightly: `nightly`
+   Each alias's current amd64 and arm64 image labels are checked independently. An alias
+   that already points to a newer release is never moved backward.
+10. Deterministically update the matching Home Assistant add-on, then dispatch the
+    frontend version from `source_sha` to `app.music-assistant.io`.
 
-### Beta Channel
-- **Format**: `X.Y.Z.bN` (e.g., `2.1.0.b1`, `2.1.0.b2`)
-- **Examples**:
-  - ✅ `2.1.0.b1`
-  - ✅ `2.2.0.b3`
-  - ❌ `2.1.0` (must have beta suffix)
+The exact image tag is already the full version (`X.Y.Z`, `X.Y.ZbN`, `X.Y.ZrcN`, or
+`X.Y.Z.devN`). Rolling aliases are never pushed before the immutable release verifies.
+Normal channel releases are forward-only. This workflow does not define a legacy-branch
+backport process for publishing an older version after a newer channel release.
 
-### Nightly Channel
-- **Format**: `X.Y.Z.devN` (e.g., `2.1.0.dev1`, `2.1.0.dev20251023`)
-- **Examples**:
-  - ✅ `2.1.0.dev1`
-  - ✅ `2.1.0.dev20251023`
-  - ❌ `2.1.0` (must have dev suffix)
+## Starting a release
 
-## What the Workflow Does
+The scheduled workflow checks nightly releases automatically. For a manual version:
 
-### 1. Validation & Build (`validate-and-build` job)
-- ✅ Validates the version number format matches the selected channel
-- ✅ Updates the version in `pyproject.toml`
-- ✅ Builds the Python package (wheel and source distribution)
-- ✅ Uploads artifacts for use in subsequent jobs
+1. Run **Auto Release** from the `dev` branch.
+2. Select `stable`, `rc`, `beta`, or `nightly`.
+3. Add important notes when needed.
 
-### 2. Create Release (`create-release` job)
-- ✅ Checks out the correct branch (stable for stable releases, dev for beta/nightly)
-- ✅ Determines the previous release tag for the same channel
-- ✅ Uses Release Drafter to generate release notes from PRs/commits on that branch
-- ✅ **Extracts and appends frontend changes** from music-assistant-frontend update PRs
-- ✅ **Merges and deduplicates contributors** from both server and frontend PRs
-- ✅ Creates a GitHub release (marked as prerelease for beta/nightly)
-- ✅ Attaches the built Python packages to the release
+Auto-release calculates the next version and invokes **Create Release** with its captured
+source SHA. **Create Release** can also be dispatched directly with an explicit version;
+for direct runs it resolves and freezes the current channel branch head itself unless you
+pass `source_sha` to recover an exact draft or published release source.
 
-#### Branch Strategy
-- **Stable releases** (`X.Y.Z`): Built from the `stable` branch
-- **Beta releases** (`X.Y.Z.bN`): Built from the `dev` branch
-- **Nightly releases** (`X.Y.Z.devN`): Built from the `dev` branch
+Always dispatch **Auto Release** and **Create Release** from `dev`, also for stable and
+RC releases. The workflows check out their release tooling (version calculation, release
+notes, add-on updates) from the ref they run on, while the channel picks the branch that
+gets released. A run from `stable` would release stable with stable's copy of the tooling,
+which can lag behind dev, so both workflows fail early when started from any other ref.
 
-This ensures stable releases only include changes that have been merged to stable, while beta and nightly releases include the latest development changes.
+Do not create or publish a GitHub release manually. A draft created outside the workflow
+is accepted only when its exact tag name and target SHA match; conflicting tags,
+published mutable releases, and mismatched drafts fail closed.
 
-#### Frontend Changes Integration
-The workflow automatically finds all "⬆️ Update music-assistant-frontend to X.X.X" PRs that were merged since the last release and extracts their release notes. These are appended to the server release notes under a "🎨 Frontend Changes" section as a unified list of all frontend changes across all versions. This ensures users can see both server and frontend changes in one place.
+## Community catalog channels
 
-#### Contributor Merging
-The workflow also extracts all `@username` mentions from both the server release notes (generated by Release Drafter) and the frontend PR descriptions, then merges and deduplicates them. The final "Thanks to our contributors" section includes everyone who contributed to both the server and frontend in this release cycle.
+A server reads the community catalog index of its own channel from
+`https://catalog.music-assistant.io/v1/<channel>.json`: nightlies read `nightly`, betas and
+RCs read `beta`, and a stable release reads `X.Y`. The registry
+(`music-assistant/community-catalog`) builds an index for each channel in its
+`channels.json` and lists only provider versions that passed the checks in that channel's
+server image. Without the index of its channel, a stable release offers no catalog
+providers in the Marketplace, and a refresh reports that the catalog could not be reached.
+Each step below is a pull request on the registry; how to add a channel, change its image,
+or freeze it is in the registry's `MAINTAINING.md`, section **Channels**.
 
-**Example of final release notes structure:**
-```markdown
-## ⚠ Breaking Changes
-- Server breaking change (by @serverdev in #123)
+For every new minor version `X.Y`:
 
-## 🚀 Features and enhancements
-- Server feature 1 (by @contributor1 in #124)
-- Server feature 2 (by @contributor2 in #125)
+1. **First beta of `X.Y` published:** add the stable `X.Y` channel with the image
+   `ghcr.io/music-assistant/server:beta`. The registry's daily **Releases** workflow checks
+   the provider versions on the new channel; dispatch it to start right away. A pull
+   request on `dev` that moves a provider out of the server needs this channel once
+   `X.(Y-1).0` is out (`scripts/check_moved_providers.py`), so it waits until the channel
+   is added.
+2. **Before the stable release:** open `https://catalog.music-assistant.io/v1/X.Y.json`
+   (for example `v1/2.11.json`) and `v1/beta.json`; until now both channels run in the beta
+   image. Release `X.Y.0` only when `v1/X.Y.json` loads, its `channel` is `X.Y`, and
+   every provider with a `latest` version in `v1/beta.json` has one there too.
+3. **After the stable release:** once `ghcr.io/music-assistant/server:X.Y` exists, set the
+   image of the stable `X.Y` channel to it.
+4. **Stable release of the next minor version:** mark the stable `X.Y` channel `frozen`
+   (2.11 is frozen when 2.12.0 is out). Its versions are no longer checked, while blocks
+   and withdrawals still reach its index.
 
-## 🐛 Bugfixes
-- Server bugfix (by @contributor1 in #126)
+## Marketplace suggestions
 
-## 🎨 Frontend Changes
-• Add the provider type on items on search (by @frontenddev in #1174)
-• Fix player menu position (by @contributor3 in #1175)
-• Update translations (by @translator in #1170)
-• Fix dark mode styling issue (by @frontenddev in #1171)
+Two rows of the Marketplace come from lists the team keeps by hand in
+`music_assistant/constants.py`: `CATALOG_POPULAR` ("Popular") and `CATALOG_PAIRINGS`
+("Goes well with what you have"). Before the first beta of every minor version, check that
+they still fit: what users set up most today, and what a new provider pairs well with. A
+change is a normal pull request on `dev`. The "New in X.Y" row needs no step: the release
+build writes it.
 
-## :bow: Thanks to our contributors
+## Authentication
 
-Special thanks to the following contributors who helped with this release:
+Same-repository tags, releases, assets, attestations, and GHCR writes use the job's
+built-in `GITHUB_TOKEN` and `github-actions[bot]`.
 
-@contributor1, @contributor2, @contributor3, @frontenddev, @serverdev, @translator
+Administrative and cross-repository work uses a fresh installation token in each job
+from the private `music-assistant-bot` GitHub App. Tokens are never passed between jobs
+and are restricted to one repository and the permission needed by that job.
+
+The server repository must define:
+
+- Repository variable `MUSIC_ASSISTANT_BOT_CLIENT_ID`
+- Repository secret `MUSIC_ASSISTANT_BOT_PRIVATE_KEY`
+
+The App installation must include these selected repositories:
+
+| Repository | Token permission used by this workflow |
+|---|---|
+| `music-assistant/server` | Administration: read |
+| `music-assistant/appvars` | Contents: read |
+| `music-assistant/home-assistant-addon` | Contents: write |
+| `music-assistant/app.music-assistant.io` | Contents: write |
+
+The App itself must be approved for Administration read and Contents write. Each minted
+token is downscoped from those installation permissions. The workflow verifies that the
+token's App slug is `musicassistant-bot` and its installation ID is `146062122`.
+
+## Recovery
+
+Rerun the failed workflow with the same version and `source_sha`.
+
+If you need to resume an exact draft or published release after the branch has advanced,
+reuse the workflow-created source SHA from the matching tag or draft target commit:
+
+```bash
+gh workflow run release.yml --ref dev -f version=2.10.0.dev2026072510 -f channel=nightly -f source_sha=a087405a28d2c0991803dbd9c037dc76fd05a631
 ```
 
-### 3. PyPI Publish (`pypi-publish` job)
-- ✅ **Only runs for stable releases**
-- ✅ Publishes the package to PyPI using the configured token
+Use the exact commit recorded by the workflow-created tag or draft. There is no moving
+branch recovery path.
 
-### 4. Docker Image Build (`build-and-push-container-image` job)
-- ✅ Builds multi-platform Docker images (amd64 + arm64)
-- ✅ Uses the correct base image version for the channel
-- ✅ Tags images appropriately based on the channel:
+- **Before publication:** The matching draft remains mutable. Complete assets are
+  downloaded and reused byte-for-byte; incomplete assets are replaced. If the exact
+  image already exists, its source, wheel digest, platforms, OCI digest, and official
+  build info must match, otherwise the rerun stops without overwriting it, so a build info
+  failure needs its fix released under a new version. Run-scoped build artifacts remain
+  available to GitHub's **Re-run failed jobs** path. A crash after exact tag creation but
+  before draft creation can resume only when the annotated tag has the workflow's exact
+  source marker and `github-actions[bot]` identity.
+- **After publication:** Tests, package builds, draft mutation, and publication are
+  skipped. The immutable release, assets, attestations, tag, and exact image are verified
+  again, then rolling aliases and downstream updates resume. If a newer release already
+  superseded this version, verification still runs but older downstream state is not
+  restored.
 
-#### Stable Release Tags
-- `ghcr.io/music-assistant/server:X.Y.Z`
-- `ghcr.io/music-assistant/server:X.Y`
-- `ghcr.io/music-assistant/server:X`
-- `ghcr.io/music-assistant/server:stable`
-- `ghcr.io/music-assistant/server:latest`
+An immutable release with incorrect contents cannot be repaired. Publish a new version
+that supersedes it. A published mutable release is also never adopted by this workflow.
 
-#### Beta Release Tags
-- `ghcr.io/music-assistant/server:X.Y.Z.bN`
-- `ghcr.io/music-assistant/server:beta`
+The add-on changelog update removes duplicate entries for the same version, prepends one
+canonical entry using the GitHub publication date, and retains three distinct releases.
+The add-on repository's default branch is resolved through GitHub, and non-fast-forward
+updates retry a bounded pull/rebase/push sequence.
 
-#### Nightly Release Tags
-- `ghcr.io/music-assistant/server:X.Y.Z.devN`
-- `ghcr.io/music-assistant/server:nightly`
+The `music_assistant_dev` add-on is not updated by a release. It has no prebuilt image:
+the Supervisor builds it locally from `ghcr.io/music-assistant/server:dev`, which the
+Development image workflow (`dev-image.yml`) builds on the new nightly after a release
+run. Once that workflow has pushed and verified `:dev`, it sets the add-on to the
+nightly's version, which offers installed add-ons the rebuild that picks up the new image
+and the current wrapper files. A release run that brings no new nightly leaves `:dev`
+and the add-on as they are. The add-on gets no changelog entry, because it runs whichever
+source branch the user configured rather than the published release.
 
-### 5. Update Add-on Repository (`update-addon-repository` job)
-- ✅ Determines the correct add-on folder based on channel:
-  - **Stable**: `music_assistant`
-  - **Beta**: `music_assistant_beta`
-  - **Nightly**: `music_assistant_nightly`
-- ✅ Updates `config.yaml` with the new version number
-- ✅ Updates `CHANGELOG.md` with the full release notes
-- ✅ Keeps only the last 2 versions in the changelog (removes older entries)
-- ✅ Commits and pushes changes directly to the `music-assistant/home-assistant-addon` repository
+Frontend recovery reads the target repository's `channels.json` first. Equal or newer
+frontend state suppresses the dispatch; an older state receives a payload containing a
+stable `server@$VERSION` idempotency key, channel, frontend and server versions, source
+SHA, and image digest. The receiver does not yet persist the idempotency key itself, so
+an immediate rerun while the first dispatch is still in flight can enqueue a replacement;
+the receiver's per-channel concurrency cancels the older in-flight run.
 
-This ensures the Home Assistant add-on is automatically updated with each release, making it immediately available to users!
+## Rollout
 
-## Base Image Versions
+Perform rollout in this order:
 
-The workflow uses different base image versions per channel (configured in workflow env vars):
+1. Merge the support hardening PR for existing `music-assistant-bot` token usage.
+2. Add/approve the App's Administration read and Contents write permissions and the four
+   selected repositories above.
+3. Merge the server release-workflow PR.
+4. Enable immutable releases for `music-assistant/server`.
+5. Run a unique nightly canary and verify its release, two assets, exact multi-arch image,
+   rolling `nightly` alias, add-on update, and frontend dispatch.
 
-- **Stable**: `1.3.1`
-- **Beta**: `1.3.2`
-- **Nightly**: `1.3.2`
-
-These can be updated in the workflow file's `env` section.
-
-## Release Notes
-
-Release notes are automatically generated by our custom release notes generator based on:
-- Merged pull requests since the last release of the same channel
-- PR labels (breaking-change, feature, bugfix, etc.)
-- Contributors list (merged from server and frontend PRs)
-- Frontend changes extracted from frontend update PRs
-
-The configuration is in `.github/release-notes-config.yml`.
-
-See `.github/actions/generate-release-notes/README.md` for more details on how the generator works.
-
-## Examples
-
-### Creating a Stable Release
-```
-Version: 2.1.0
-Channel: stable
-```
-This will:
-- Create release `2.1.0` (not a prerelease)
-- Publish to PyPI
-- Tag Docker images with `2.1.0`, `2.1`, `2`, `stable`, and `latest`
-
-### Creating a Beta Release
-```
-Version: 2.2.0.b1
-Channel: beta
-```
-This will:
-- Create release `2.2.0.b1` (marked as prerelease)
-- Skip PyPI publish
-- Tag Docker images with `2.2.0.b1` and `beta`
-
-### Creating a Nightly Release
-```
-Version: 2.2.0.dev20251023
-Channel: nightly
-```
-This will:
-- Create release `2.2.0.dev20251023` (marked as prerelease)
-- Skip PyPI publish
-- Tag Docker images with `2.2.0.dev20251023` and `nightly`
-
-## Troubleshooting
-
-### Workflow Fails During Validation
-- Check that your version number matches the format for the selected channel
-- Ensure the version doesn't already exist as a tag
-
-### PyPI Publish Fails
-- Verify the `PYPI_TOKEN` secret is configured correctly
-- Check that the version doesn't already exist on PyPI
-
-### Docker Build Fails
-- Check that the base image version exists
-- Verify the Dockerfile is compatible with the version being built
-
-## Migration Notes
-
-This workflow replaces the previous `release.yml` which was triggered by creating a release in GitHub. Key differences:
-
-- **Before**: Create a release manually → workflow publishes it
-- **Now**: Trigger workflow → it creates and publishes the release
-
-The new approach provides better automation, validation, and consistency across channels.
+Keep the immutable-release setting disabled until the server PR has merged. Enabling it
+against the previous publish-first workflow can strand incomplete public releases.

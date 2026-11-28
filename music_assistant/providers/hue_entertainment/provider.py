@@ -2,8 +2,9 @@
 Hue Lights Sync provider for Music Assistant.
 
 Discovers entertainment areas on a paired Hue bridge and creates
-virtual Sendspin players for each. When music plays to a virtual player,
-the lights in that entertainment area react to the music.
+virtual Sendspin players for each, or creates one player for a set of
+Hue lamps on ZHA. When music plays to a virtual player, its lights
+react to the music.
 """
 
 from __future__ import annotations
@@ -12,22 +13,31 @@ import logging
 from typing import TYPE_CHECKING
 
 from hue_entertainment import HueEntertainmentAPI
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
+from music_assistant_models.enums import ConfigEntryType
 from zeroconf import ServiceStateChange
 
 from music_assistant.models.plugin import PluginProvider
 
 from .bridge import HueEntertainmentBridgeManager
 from .constants import (
+    BACKEND_ZHA,
     COLOR_MODES,
+    CONF_BACKEND,
     CONF_BRIDGE_HOST,
     CONF_BRIDGE_ID,
     CONF_BRIGHTNESS,
     CONF_COLOR_MODE,
     CONF_HUE_LATENCY_MS,
     CONF_USERNAME,
+    CONF_ZIGBEE_LIGHTS,
+    CONF_ZIGBEE_NAME,
+    DEFAULT_BRIGHTNESS,
     DEFAULT_COLOR_MODE,
     DEFAULT_HUE_LATENCY_MS,
 )
+from .settings import get_brightness, get_color_mode, get_hue_latency_ms
+from .targets import HueAreaTarget, ZigbeeTarget
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
@@ -55,21 +65,57 @@ class HueEntertainmentProvider(PluginProvider):
         self._hue_api: HueEntertainmentAPI | None = None
         self._bridge_manager: HueEntertainmentBridgeManager | None = None
 
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """
+        Return the (options) config entries for the Hue Entertainment provider.
+
+        Bridge pairing runs in the interactive setup flow (see ``setup_flow.py``); only the
+        playback/visualization settings are configured here.
+        """
+        return (
+            ConfigEntry(
+                key=CONF_BRIGHTNESS,
+                type=ConfigEntryType.INTEGER,
+                default_value=DEFAULT_BRIGHTNESS,
+                range=(0, 100),
+                category="settings",
+            ),
+            ConfigEntry(
+                key=CONF_COLOR_MODE,
+                type=ConfigEntryType.STRING,
+                default_value=DEFAULT_COLOR_MODE,
+                options=[ConfigValueOption(mode, title=mode.capitalize()) for mode in COLOR_MODES],
+                category="settings",
+            ),
+            ConfigEntry(
+                key=CONF_HUE_LATENCY_MS,
+                type=ConfigEntryType.INTEGER,
+                default_value=DEFAULT_HUE_LATENCY_MS,
+                range=(0, 3000),
+                immediate_apply=True,
+                category="settings",
+            ),
+        )
+
     @property
     def hue_api(self) -> HueEntertainmentAPI | None:
         """Return the Hue API client."""
         return self._hue_api
 
     async def loaded_in_mass(self) -> None:
-        """Initialize Hue bridge connection and set up entertainment area bridges."""
+        """Set up the light players: per entertainment area of the bridge, or the ZHA lamps."""
         # Migrate orphaned color_mode values from older versions to the default
         # so the settings dropdown shows a valid option.
         stored_mode = self.config.get_value(CONF_COLOR_MODE)
         if stored_mode is not None and str(stored_mode) not in COLOR_MODES:
             self._update_config_value(CONF_COLOR_MODE, DEFAULT_COLOR_MODE)
 
-        host = self.config.get_value(CONF_BRIDGE_HOST)
-        username = self.config.get_value(CONF_USERNAME)
+        if self.get_setup_value(CONF_BACKEND) == BACKEND_ZHA:
+            await self._setup_zigbee()
+            return
+
+        host = self.get_setup_value(CONF_BRIDGE_HOST)
+        username = self.get_setup_value(CONF_USERNAME)
 
         if not host or not username:
             self.logger.warning("Hue bridge not configured, provider inactive")
@@ -90,9 +136,9 @@ class HueEntertainmentProvider(PluginProvider):
                     len(areas),
                     ", ".join(a.name for a in areas),
                 )
-            await self._bridge_manager.setup_bridges(areas)
+            await self._bridge_manager.setup_bridges([HueAreaTarget(self, a) for a in areas])
             self.available = True
-        except Exception as err:
+        except Exception as err:  # noqa: BLE001 - any failure marks the bridge unavailable
             self.logger.error("Failed to initialize Hue bridge at %s: %s", host, err)
             self.available = False
 
@@ -122,7 +168,7 @@ class HueEntertainmentProvider(PluginProvider):
         if not bridge_id:
             return
 
-        configured_bridge_id = self.config.get_value(CONF_BRIDGE_ID) or ""
+        configured_bridge_id = self.get_setup_value(CONF_BRIDGE_ID) or ""
 
         if state_change == ServiceStateChange.Removed:
             if bridge_id == configured_bridge_id:
@@ -149,7 +195,7 @@ class HueEntertainmentProvider(PluginProvider):
             return
 
         # Update the host if it changed
-        current_host = self.config.get_value(CONF_BRIDGE_HOST) or ""
+        current_host = self.get_setup_value(CONF_BRIDGE_HOST) or ""
         if new_host != current_host:
             self.logger.info(
                 "Hue bridge %s IP changed from %s to %s",
@@ -160,7 +206,7 @@ class HueEntertainmentProvider(PluginProvider):
             if self._hue_api:
                 self._hue_api.host = new_host
             # Persist the new IP
-            self._update_config_value(CONF_BRIDGE_HOST, new_host)
+            self._update_setup_data(CONF_BRIDGE_HOST, new_host)
 
         if not self.available:
             self.available = True
@@ -168,8 +214,10 @@ class HueEntertainmentProvider(PluginProvider):
             if self._hue_api and self._bridge_manager:
                 try:
                     areas = await self._hue_api.get_entertainment_areas()
-                    await self._bridge_manager.setup_bridges(areas)
-                except Exception as err:
+                    await self._bridge_manager.setup_bridges(
+                        [HueAreaTarget(self, a) for a in areas]
+                    )
+                except Exception as err:  # noqa: BLE001 - a failed reinit must not break the update
                     self.logger.warning("Failed to reinitialize bridges: %s", err)
 
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
@@ -179,17 +227,35 @@ class HueEntertainmentProvider(PluginProvider):
         Settings like brightness/color_mode can be updated
         without a full provider reload.
         """
-        settings_keys = {CONF_BRIGHTNESS, CONF_COLOR_MODE, CONF_HUE_LATENCY_MS}
-        if changed_keys & settings_keys and self._bridge_manager:
+        # changed_keys arrive namespaced as 'values/<key>'; only skip the reload when
+        # every changed key can be applied in place (anything else, including the
+        # log level, still needs the base implementation).
+        settings_keys = {
+            f"values/{key}" for key in (CONF_BRIGHTNESS, CONF_COLOR_MODE, CONF_HUE_LATENCY_MS)
+        }
+        if changed_keys and changed_keys <= settings_keys and self._bridge_manager:
             self._bridge_manager.update_settings(
-                color_mode=str(config.get_value(CONF_COLOR_MODE) or "smooth"),
-                brightness=int(float(str(config.get_value(CONF_BRIGHTNESS) or 100))),
-                hue_latency_ms=int(
-                    float(str(config.get_value(CONF_HUE_LATENCY_MS) or DEFAULT_HUE_LATENCY_MS))
-                ),
+                color_mode=get_color_mode(config),
+                brightness=get_brightness(config),
+                hue_latency_ms=get_hue_latency_ms(config),
             )
             self.config = config
             return
 
-        # For other changes (host, credentials), do a full reload
         await super().update_config(config, changed_keys)
+
+    async def _setup_zigbee(self) -> None:
+        """Set up the player for the ZHA lamps; Home Assistant is only needed once it streams."""
+        stored = self.get_setup_value(CONF_ZIGBEE_LIGHTS) or []
+        lights: list[tuple[str, int]] = []
+        for value in stored if isinstance(stored, list) else []:
+            ieee, _, zones = str(value).rpartition("/")
+            lights.append((ieee, int(zones)))
+        if not lights:
+            self.logger.warning("No ZHA lamps configured, provider inactive")
+            self.available = False
+            return
+        name = str(self.get_setup_value(CONF_ZIGBEE_NAME) or self.name)
+        self._bridge_manager = HueEntertainmentBridgeManager(self)
+        await self._bridge_manager.setup_bridges([ZigbeeTarget(self, lights, name)])
+        self.available = True

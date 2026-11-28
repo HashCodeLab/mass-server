@@ -3,24 +3,31 @@ Image handling for the Metadata Controller.
 
 Provides the ImageProxyMixin, mixed into the MetaDataController, which resolves
 media images to (proxied) URLs, renders and caches thumbnails, serves the
-``/imageproxy`` HTTP endpoints, extracts colour palettes and builds playlist
-collage images.
+``/imageproxy`` HTTP endpoint, extracts colour palettes and stores custom images.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
-import random
 import threading
-import urllib.parse
-from base64 import b64encode
-from time import time
+import time
+from base64 import b64decode, b64encode
+from contextlib import suppress
 from typing import TYPE_CHECKING, cast
 
 import aiofiles
+import shortuuid
 from aiohttp import web
+from music_assistant_models.auth import Scope
 from music_assistant_models.enums import ImageType
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import (
+    InvalidDataError,
+    MediaNotFoundError,
+    ProviderUnavailableError,
+    ResourceTemporarilyUnavailable,
+    RetriesExhausted,
+)
 from music_assistant_models.media_items import (
     Album,
     BrowseFolder,
@@ -31,31 +38,31 @@ from music_assistant_models.media_items import (
     Track,
 )
 
-from music_assistant.constants import VERBOSE_LOG_LEVEL
+from music_assistant.constants import CUSTOM_IMAGES_DIRNAME, VERBOSE_LOG_LEVEL
 from music_assistant.helpers.api import api_command
-from music_assistant.helpers.colors import get_palette, get_palette_for_url
+from music_assistant.helpers.colors import get_palette, invalidate_cached_palette
 from music_assistant.helpers.images import (
-    create_collage,
+    MAX_CUSTOM_IMAGE_BYTES,
     create_thumb_hash,
     detect_image_content_format,
     get_image_data,
     get_image_thumb,
+    invalidate_cached_image,
+    validate_custom_image,
 )
 from music_assistant.helpers.security import is_safe_path
 
 from .constants import (
     _ALLOWED_IMAGEPROXY_SIZES,
+    _ALLOWED_IMAGEPROXY_SIZES_STR,
     _IMAGE_ID_CACHE_TTL,
     _IMAGE_ID_LRU_MAX,
     _IMAGEPROXY_CONTENT_TYPES,
     _IMAGEPROXY_PATH_PREFIX,
-    _LEGACY_DEPRECATION_LOG_INTERVAL,
-    _LEGACY_DEPRECATION_PRUNE_AFTER,
     CACHE_CATEGORY_IMAGE_IDS,
 )
 from .helpers import (
     _detect_image_format,
-    _is_safe_imageproxy_request_path,
     _normalize_imageproxy_format,
 )
 
@@ -72,8 +79,7 @@ class ImageProxyMixin:
     Image/imageproxy functionality for the MetaDataController.
 
     Expects to be mixed with a class providing ``mass``, ``cache``, ``logger``,
-    ``domain``, the ``_collage_images_dir`` set during setup and the image-id
-    LRU bookkeeping attributes initialised in ``__init__``.
+    ``domain`` and the image-id LRU bookkeeping attributes initialised in ``__init__``.
     """
 
     if TYPE_CHECKING:
@@ -81,10 +87,10 @@ class ImageProxyMixin:
         cache: CacheController
         logger: logging.Logger
         domain: str
-        _collage_images_dir: str
+        _image_id_forward: dict[tuple[str, str], str]
         _image_id_lru: OrderedDict[str, tuple[str, str]]
+        _image_id_persisted: dict[str, float]
         _image_id_lock: threading.Lock
-        _legacy_imageproxy_warn_at: dict[str, float]
 
     def compute_image_id(self, provider: str, path: str) -> str:
         """
@@ -100,14 +106,33 @@ class ImageProxyMixin:
         :param provider: Provider id that owns / can resolve the image.
         :param path: Image path or URL as the provider knows it.
         """
+        # fast path: a bare dict read is atomic, so no hashing or locking is
+        # needed for an image that was serialized before. This runs for every
+        # image occurrence in every outbound message, so it must stay cheap.
+        image_key = (provider, path)
+        if (image_id := self._image_id_forward.get(image_key)) is not None:
+            return image_id
         image_id = create_thumb_hash(provider, path)
+        now = time.time()
         with self._image_id_lock:
-            if image_id in self._image_id_lru:
-                self._image_id_lru.move_to_end(image_id)
-                return image_id
-            self._image_id_lru[image_id] = (provider, path)
+            self._image_id_forward[image_key] = image_id
+            while len(self._image_id_forward) > _IMAGE_ID_LRU_MAX:
+                del self._image_id_forward[next(iter(self._image_id_forward))]
+            self._image_id_lru[image_id] = image_key
+            self._image_id_lru.move_to_end(image_id)
             while len(self._image_id_lru) > _IMAGE_ID_LRU_MAX:
                 self._image_id_lru.popitem(last=False)
+            # skip the persist when this process already stored the mapping
+            # recently; re-persist once the stored row has burned through half
+            # its TTL so long-lived ids remain resolvable across restarts
+            persisted_at = self._image_id_persisted.get(image_id)
+            if persisted_at is not None and now - persisted_at < _IMAGE_ID_CACHE_TTL / 2:
+                return image_id
+            # mark optimistically at schedule time to dedupe concurrent bursts;
+            # _persist_image_id drops the marker again if storing fails
+            self._image_id_persisted[image_id] = now
+            while len(self._image_id_persisted) > _IMAGE_ID_LRU_MAX:
+                del self._image_id_persisted[next(iter(self._image_id_persisted))]
         # the to_dict hook calls us from the executor when running under
         # _send_message; only call create_task directly when we know we are
         # on the loop thread, otherwise hop across via call_soon_threadsafe
@@ -142,6 +167,9 @@ class ImageProxyMixin:
                     self._image_id_lru[image_id] = result
                     while len(self._image_id_lru) > _IMAGE_ID_LRU_MAX:
                         self._image_id_lru.popitem(last=False)
+                    self._image_id_forward[result] = image_id
+                    while len(self._image_id_forward) > _IMAGE_ID_LRU_MAX:
+                        del self._image_id_forward[next(iter(self._image_id_forward))]
                 return result
         return None
 
@@ -191,14 +219,17 @@ class ImageProxyMixin:
                 return None  # can not happen, but guard for type checker
             media_item = retrieved_item
 
-        if media_item and media_item.metadata.images:
-            for img in media_item.metadata.images:
-                if img.type != img_type:
-                    continue
-                if not img.remotely_accessible and not resolve:
-                    # ignore image if its not remotely accessible and we don't allow resolving
-                    continue
-                return self.get_image_url(img, prefer_proxy=not img.remotely_accessible)
+        images: list[MediaItemImage] = list(media_item.metadata.images or [])
+        if isinstance(media_item, Track) and media_item.album and media_item.album.image:
+            # always prefer the album image for tracks
+            images.insert(0, media_item.album.image)
+        for img in images:
+            if img.type != img_type:
+                continue
+            if not img.remotely_accessible and not resolve:
+                # ignore image if its not remotely accessible and we don't allow resolving
+                continue
+            return self.get_image_url(img, prefer_proxy=not img.remotely_accessible)
 
         # retry with track's album
         if isinstance(media_item, Track) and media_item.album:
@@ -238,24 +269,104 @@ class ImageProxyMixin:
             return f"{base_url}/imageproxy/{image_id}?size={size}&fmt={image_format}"
         return image.path
 
-    @api_command("metadata/get_image_palette")
-    async def get_image_palette(self, image: MediaItemImage | str) -> MediaItemPalette | None:
+    @api_command("metadata/get_image_palette", required_scope=Scope.LIBRARY_READ)
+    async def get_image_palette(self, image_id: str) -> MediaItemPalette | None:
         """
-        Get the color palette extracted from an image.
+        Get the color palette extracted from a (proxied) image.
 
         The palette follows the Sendspin color@v1 spec (primary, accent, on_dark,
         on_light, background_dark and background_light). Results are cached, so
         repeated requests for the same image are cheap.
 
-        :param image: A MediaItemImage to read colors from, or an image URL (either a
-            direct URL or an imageproxy URL as produced by `get_image_url`).
+        :param image_id: The opaque imageproxy image id (the ``proxy_id`` field on a
+            ``MediaItemImage``). Resolved to the image registered for that id; an
+            unknown id yields None.
         """
-        if not isinstance(image, MediaItemImage):
-            return await get_palette_for_url(self.mass, image)
+        resolved = await self.resolve_image_id(image_id)
+        if resolved is None:
+            return None
+        provider, path = resolved
         try:
-            return await get_palette(self.mass, image.path, image.provider)
+            return await get_palette(self.mass, path, provider)
         except MediaNotFoundError, OSError:
             return None
+
+    async def invalidate_image_cache(self, provider: str, path: str) -> None:
+        """
+        Drop every cached artifact for an image so the next request re-fetches it.
+
+        Removes the cached source bytes, all thumbnail size/format variants
+        (memory + disk) and the extracted color palette. Call this when the
+        image content behind an unchanged (provider, path) identity has
+        changed, e.g. a local file whose (embedded) artwork was replaced.
+
+        :param provider: Provider (instance) id that owns / can resolve the image.
+        :param path: Image path or URL exactly as referenced by media items.
+        """
+        await invalidate_cached_image(self.mass, provider, path)
+        await invalidate_cached_palette(self.mass, provider, path)
+
+    async def store_custom_image(self, data: str, name_prefix: str) -> MediaItemImage:
+        """
+        Validate and store base64 image data, return the image that references it.
+
+        PNG, JPEG, WebP, GIF or BMP is accepted; the format is detected from the
+        actual content. Each upload gets a unique path.
+
+        :param data: Base64 encoded image bytes, optionally as a data-URL.
+        :param name_prefix: Prefix of the generated filename, e.g. `genre.12`.
+        """
+        # a data-URL prefix is allowed for convenience (that's what a browser
+        # FileReader produces); only the base64 payload after the comma is used
+        if data.startswith("data:"):
+            data = data.split(",", 1)[-1]
+        # base64 inflates by roughly 4/3, so bound the encoded input before decoding
+        # to cap memory, then confirm the decoded size against the real limit
+        if len(data) > MAX_CUSTOM_IMAGE_BYTES // 3 * 4 + 8:
+            raise InvalidDataError("Image exceeds the size limit")
+        try:
+            raw = b64decode(data, validate=True)
+        except ValueError as err:
+            raise InvalidDataError("Image data is not valid base64") from err
+        ext = await asyncio.to_thread(validate_custom_image, raw)
+        images_dir = os.path.join(self.mass.storage_path, CUSTOM_IMAGES_DIRNAME)
+        await asyncio.to_thread(os.makedirs, images_dir, exist_ok=True)
+        # a new path per upload keeps stale cached variants from ever being served
+        filename = f"{name_prefix}.{shortuuid.random(8).lower()}.{ext}"
+        async with aiofiles.open(os.path.join(images_dir, filename), "wb") as outfile:
+            await outfile.write(raw)
+        return MediaItemImage(
+            type=ImageType.THUMB,
+            path=f"{CUSTOM_IMAGES_DIRNAME}/{filename}",
+            provider="builtin",
+            remotely_accessible=False,
+        )
+
+    async def delete_custom_image(self, image: MediaItemImage) -> None:
+        """
+        Delete a stored custom image and its cached variants.
+
+        A no-op for an image that is not a stored custom image.
+
+        :param image: The image to delete.
+        """
+        if not self.is_custom_image(image):
+            return
+        await self.invalidate_image_cache(image.provider, image.path)
+        images_dir = os.path.join(self.mass.storage_path, CUSTOM_IMAGES_DIRNAME)
+        filename = image.path.removeprefix(f"{CUSTOM_IMAGES_DIRNAME}/")
+        if not is_safe_path(filename, images_dir):
+            return
+        with suppress(FileNotFoundError):
+            await asyncio.to_thread(os.remove, os.path.join(images_dir, filename))
+
+    def is_custom_image(self, image: MediaItemImage) -> bool:
+        """
+        Return True when the image is a user-uploaded custom image.
+
+        :param image: The image to check.
+        """
+        return image.provider == "builtin" and image.path.startswith(f"{CUSTOM_IMAGES_DIRNAME}/")
 
     async def get_thumbnail(
         self,
@@ -273,9 +384,11 @@ class ImageProxyMixin:
             thumbnail_bytes, content_format = await self._resolve_thumbnail(
                 path, provider, size, image_format, flatten_transparency
             )
-        except (MediaNotFoundError, OSError) as err:
+        except (MediaNotFoundError, ProviderUnavailableError, OSError) as err:
             # normalize a missing/unreadable image into one typed error so callers
-            # (and not just the HTTP imageproxy handler) can handle it uniformly
+            # (and not just the HTTP imageproxy handler) can handle it uniformly.
+            # an unavailable provider is included: to a caller it is equally unreadable,
+            # and leaking it would abort sends that only meant to skip the artwork
             raise MediaNotFoundError(f"Image not found or unreadable: {path}") from err
         if base64:
             enc_image = b64encode(thumbnail_bytes).decode()
@@ -296,13 +409,20 @@ class ImageProxyMixin:
             return web.Response(status=400)
         image_id = request.path[len(_IMAGEPROXY_PATH_PREFIX) :].rstrip("/").lower()
         if len(image_id) != 64 or any(c not in "0123456789abcdef" for c in image_id):
-            return web.Response(status=400)
+            return web.Response(status=400, text="Invalid image id")
         try:
             size = int(request.query.get("size", "0"))
         except ValueError:
-            return web.Response(status=400)
+            return web.Response(
+                status=400,
+                text=f"Invalid size parameter: must be one of {_ALLOWED_IMAGEPROXY_SIZES_STR}.",
+            )
         if size not in _ALLOWED_IMAGEPROXY_SIZES:
-            return web.Response(status=400)
+            return web.Response(
+                status=400,
+                text=f"Unsupported size {size}: must be one of {_ALLOWED_IMAGEPROXY_SIZES_STR} "
+                "(0 = original size).",
+            )
         resolved = await self.resolve_image_id(image_id)
         if resolved is None:
             return web.Response(status=404)
@@ -311,89 +431,6 @@ class ImageProxyMixin:
             request.query.get("fmt")
         ) or _detect_image_format(path)
         return await self._serve_thumbnail(path, provider, size, image_format)
-
-    async def handle_legacy_imageproxy(self, request: web.Request) -> web.Response:
-        """
-        Serve an image for a legacy `/imageproxy?provider=&path=&size=&fmt=` request.
-
-        DEPRECATED: this form requires the client to carry the full provider id
-        and (often URL-shaped) path on the query string, which produces
-        unwieldy double-encoded URLs and an open surface for arbitrary path
-        injection. New clients must use the `proxy_id` field on
-        `MediaItemImage` and hit `handle_imageproxy` instead. Each remote IP
-        gets a throttled deprecation `warning` log per minute.
-        """
-        self._maybe_log_legacy_imageproxy(request)
-        try:
-            path = request.query["path"]
-        except KeyError:
-            return web.Response(status=400)
-        provider = request.query.get("provider", "builtin")
-        if provider in ("url", "file", "http"):
-            # legacy aliases kept for backwards compatibility with old clients
-            provider = "builtin"
-        try:
-            size = int(request.query.get("size", "0"))
-        except ValueError:
-            return web.Response(status=400)
-        if size not in _ALLOWED_IMAGEPROXY_SIZES:
-            return web.Response(status=400)
-        image_format = _normalize_imageproxy_format(
-            request.query.get("fmt")
-        ) or _detect_image_format(path)
-        # path was double-encoded by old get_image_url(); decode iteratively
-        # until stable so we cope with any extra wrapping clients may have done
-        for _ in range(3):
-            if "%" not in path:
-                break
-            decoded = urllib.parse.unquote_plus(path)
-            if decoded == path:
-                break
-            path = decoded
-        if not _is_safe_imageproxy_request_path(path):
-            return web.Response(status=400)
-        if not self.mass.get_provider(provider) and not path.startswith("http"):
-            return web.Response(status=404)
-        return await self._serve_thumbnail(path, provider, size, image_format)
-
-    async def create_collage_image(
-        self,
-        images: list[MediaItemImage],
-        filename: str,
-        fanart: bool = False,
-    ) -> MediaItemImage | None:
-        """Create collage thumb/fanart image for (in-library) playlist."""
-        if (len(images) < 8 and fanart) or len(images) < 3:
-            # require at least some images otherwise this does not make a lot of sense
-            return None
-        # limit to 50 images to prevent we're going OOM
-        if len(images) > 50:
-            images = random.sample(images, 50)
-        else:
-            random.shuffle(images)
-        try:
-            # create collage thumb from playlist tracks
-            # if playlist has no default image (e.g. a local playlist)
-            dimensions = (2500, 1750) if fanart else (1500, 1500)
-            img_data = await create_collage(self.mass, images, dimensions)
-            # always overwrite existing path
-            file_path = os.path.join(self._collage_images_dir, filename)
-            async with aiofiles.open(file_path, "wb") as _file:
-                await _file.write(img_data)
-            del img_data
-            return MediaItemImage(
-                type=ImageType.FANART if fanart else ImageType.THUMB,
-                path=f"/collage/{filename}",
-                provider="builtin",
-                remotely_accessible=False,
-            )
-        except Exception as err:
-            self.logger.warning(
-                "Error while creating playlist image: %s",
-                str(err),
-                exc_info=err if self.logger.isEnabledFor(10) else None,
-            )
-        return None
 
     async def _resolve_thumbnail(
         self,
@@ -416,14 +453,6 @@ class ImageProxyMixin:
         :param image_format: Requested output format (jpg/jpeg/png/svg).
         :param flatten_transparency: Composite alpha onto white and keep JPEG when True.
         """
-        if not self.mass.get_provider(provider) and not path.startswith("http"):
-            raise ProviderUnavailableError
-        if provider == "builtin" and path.startswith("/collage/"):
-            # special case for collage images
-            collage_rel = path.rsplit("/collage/", maxsplit=1)[-1]
-            if not is_safe_path(collage_rel):
-                raise FileNotFoundError("Invalid collage path")
-            path = os.path.join(self._collage_images_dir, collage_rel)
         if image_format == "svg":
             return await get_image_data(self.mass, path, provider), "svg"
         thumbnail_bytes = await get_image_thumb(
@@ -453,6 +482,9 @@ class ImageProxyMixin:
             # broadly catch all exceptions here to ensure we dont crash the request handler
             if isinstance(err, (MediaNotFoundError, FileNotFoundError)):
                 self.logger.log(VERBOSE_LOG_LEVEL, "Image not found: %s", path)
+            elif isinstance(err, (RetriesExhausted, ResourceTemporarilyUnavailable)):
+                # an upstream outage is expected now and then, a trace would only add noise
+                self.logger.warning("Error while fetching image %s: %s", path, str(err))
             else:
                 self.logger.warning(
                     "Error while fetching image %s: %s",
@@ -478,37 +510,30 @@ class ImageProxyMixin:
             content_type=_IMAGEPROXY_CONTENT_TYPES[content_format],
         )
 
-    def _maybe_log_legacy_imageproxy(self, request: web.Request) -> None:
-        """Emit a throttled deprecation warning for the legacy /imageproxy form."""
-        remote = request.remote or "unknown"
-        now = time()
-        if len(self._legacy_imageproxy_warn_at) > 100:
-            self._legacy_imageproxy_warn_at = {
-                ip: ts
-                for ip, ts in self._legacy_imageproxy_warn_at.items()
-                if now - ts < _LEGACY_DEPRECATION_PRUNE_AFTER
-            }
-        if (
-            now - self._legacy_imageproxy_warn_at.get(remote, 0.0)
-            < _LEGACY_DEPRECATION_LOG_INTERVAL
-        ):
-            return
-        self._legacy_imageproxy_warn_at[remote] = now
-        self.logger.warning(
-            "Deprecated /imageproxy?provider=&path= request from %s (UA: %s); "
-            "clients should read the proxy_id field on MediaItemImage and use "
-            "the canonical /imageproxy/<proxy_id> endpoint instead",
-            remote,
-            request.headers.get("User-Agent", "?"),
-        )
-
     async def _persist_image_id(self, image_id: str, provider: str, path: str) -> None:
         """Store an image-id mapping so a later imageproxy request can resolve it."""
-        await self.cache.set(
-            key=image_id,
-            data={"provider": provider, "path": path},
-            category=CACHE_CATEGORY_IMAGE_IDS,
-            provider=self.domain,
-            expiration=_IMAGE_ID_CACHE_TTL,
-            persistent=True,
-        )
+        try:
+            # the mapping is usually already stored by a previous process run;
+            # probing the expiration first turns the write storm while browsing
+            # after a restart into (much cheaper) reads. Only rewrite when the
+            # stored row is absent or has burned through half its TTL.
+            expires = await self.cache.get_expiration(
+                key=image_id,
+                category=CACHE_CATEGORY_IMAGE_IDS,
+                provider=self.domain,
+            )
+            if expires is not None and expires - time.time() > _IMAGE_ID_CACHE_TTL / 2:
+                return
+            await self.cache.set(
+                key=image_id,
+                data={"provider": provider, "path": path},
+                category=CACHE_CATEGORY_IMAGE_IDS,
+                provider=self.domain,
+                expiration=_IMAGE_ID_CACHE_TTL,
+                persistent=True,
+            )
+        except Exception:
+            # drop the optimistic marker so a later encounter retries the persist
+            with self._image_id_lock:
+                self._image_id_persisted.pop(image_id, None)
+            raise

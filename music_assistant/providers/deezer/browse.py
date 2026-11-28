@@ -27,7 +27,8 @@ from music_assistant_models.media_items import (
     UniqueList,
 )
 
-from music_assistant.controllers.cache import use_cache
+from music_assistant.controllers.cache import forget_cached, use_cache
+from music_assistant.helpers.track_filter import filter_tracks
 
 from .constants import (
     BROWSE_ALL_FLOWS,
@@ -46,6 +47,8 @@ from .constants import (
     BROWSE_TOP_PLAYLISTS,
     BROWSE_YOUR_TOP_ALBUMS,
     BROWSE_YOUR_TOP_ARTISTS,
+    DEFAULT_FLOW_CONFIG_ID,
+    FLOW_BATCH_COUNT,
     FLOW_CONFIG_PREFIX,
     FLOW_PLAYLIST_ID,
     PERSONAL_SONGS_PLAYLIST_ID,
@@ -65,6 +68,7 @@ from .parsers import (
     get_gw_item_image,
     parse_album,
     parse_artist,
+    parse_date,
     parse_gw_item,
     parse_gw_track,
     parse_playlist,
@@ -85,6 +89,14 @@ if TYPE_CHECKING:
     from .provider import DeezerProvider
 
 AUDIOBOOKS_CHANNEL = "channels/audiobooks"
+
+# row item_ids fed by the single shared gql get_recommendations payload fetch
+SHARED_PAYLOAD_ROW_IDS = (
+    "recommended_playlists",
+    "recommended_artist_playlists",
+    "recommended_tracks",
+    "new_releases",
+)
 
 
 class DeezerBrowseManager:
@@ -198,6 +210,93 @@ class DeezerBrowseManager:
 
         # Standard paths handled by base class
         return list(await base_browse(path))
+
+    # -- Recommendations --
+
+    async def get_recommendations(self) -> list[RecommendationFolder]:
+        """Get the static descriptors of Deezer's recommendation rows, without items."""
+        return [
+            RecommendationFolder(
+                item_id="made_for_you",
+                provider=self.instance_id,
+                name=BROWSE_MADE_FOR_YOU,
+                translation_key="made_for_you",
+            ),
+            RecommendationFolder(
+                item_id="recommended_playlists",
+                provider=self.instance_id,
+                name=BROWSE_RECOMMENDED_PLAYLISTS,
+                translation_key="recommended_playlists",
+            ),
+            RecommendationFolder(
+                item_id="recommended_artist_playlists",
+                provider=self.instance_id,
+                name=BROWSE_RECOMMENDED_ARTIST_PLAYLISTS,
+                translation_key="recommended_artist_playlists",
+            ),
+            RecommendationFolder(
+                item_id="recommended_tracks",
+                provider=self.instance_id,
+                name="Hot Tracks",
+                translation_key="recommended_tracks",
+            ),
+            RecommendationFolder(
+                item_id="new_releases",
+                provider=self.instance_id,
+                name="New Releases",
+                translation_key="new_releases",
+            ),
+            RecommendationFolder(
+                item_id="mood_flows",
+                provider=self.instance_id,
+                name="Deezer Mood Flows",
+                translation_key="mood_flows",
+            ),
+            RecommendationFolder(
+                item_id="genre_flows",
+                provider=self.instance_id,
+                name="Deezer Genre Flows",
+                translation_key="genre_flows",
+            ),
+            RecommendationFolder(
+                item_id="recently_played",
+                provider=self.instance_id,
+                name=BROWSE_RECENTLY_PLAYED,
+                translation_key="recently_played",
+            ),
+        ]
+
+    async def get_recommendation_items(
+        self, item_id: str
+    ) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
+        """
+        Get the items for a single recommendation row.
+
+        :param item_id: The item_id of the row, as returned by get_recommendations
+            (empty result if unknown).
+        """
+        if item_id in SHARED_PAYLOAD_ROW_IDS:
+            return await self.provider._recommendation_items_from_payload(item_id)
+        if item_id == "made_for_you":
+            folders: list[RecommendationFolder] = []
+            await self._add_made_for_you(folders)
+            return folders[0].items if folders else UniqueList()
+        if item_id in ("mood_flows", "genre_flows"):
+            return next(
+                (
+                    folder.items
+                    for folder in await self._get_flow_folders()
+                    if folder.item_id == item_id
+                ),
+                UniqueList(),
+            )
+        if item_id == "recently_played":
+            return UniqueList(await self._get_recently_played_items())
+        return UniqueList()
+
+    async def forget_playlist_tracks(self, prov_playlist_id: str) -> None:
+        """Drop the kept tracks of a regular playlist, so they are fetched anew."""
+        await forget_cached(self._get_regular_playlist_tracks, prov_playlist_id)
 
     # -- Made For You --
 
@@ -600,67 +699,6 @@ class DeezerBrowseManager:
                     items.append(parsed)
         return items
 
-    # -- Recommendations --
-
-    @use_cache(3600)
-    async def recommendations(self) -> list[RecommendationFolder]:
-        """Get Deezer's recommendations including Flow and personalized content."""
-        result: list[RecommendationFolder] = []
-        recs = await self.provider.gql_client.get_recommendations(
-            playlists_first=50,
-            artist_playlists_first=50,
-            new_releases_first=10,
-            artists_first=0,
-            hot_tracks_limit=50,
-        )
-        await self._add_made_for_you(result, recs)
-        self._add_recommended_playlists(result, recs)
-        self._add_recommended_artist_playlists(result, recs)
-        self._add_recommended_tracks(result, recs)
-        self._add_new_releases(result, recs)
-        await self._add_flow_configs(result)
-        recently_played = await self._get_recently_played_items()
-        if recently_played:
-            result.append(
-                RecommendationFolder(
-                    item_id="recently_played",
-                    provider=self.instance_id,
-                    name=BROWSE_RECENTLY_PLAYED,
-                    translation_key="recently_played",
-                    items=UniqueList(recently_played),
-                )
-            )
-        return result
-
-    async def _add_made_for_you(
-        self,
-        result: list[RecommendationFolder],
-        recs: GetRecommendationsMe | None,
-    ) -> None:
-        """Add Made For You section to recommendations."""
-        made_for_me_items: list[Playlist] = []
-        flow_me = await self.provider.gql_client.get_flow()
-        if flow_me and flow_me.flow:
-            cover = (
-                flow_me.flow.cover.urls[0]
-                if flow_me.flow.cover and flow_me.flow.cover.urls
-                else None
-            )
-            made_for_me_items.append(
-                create_virtual_playlist(self.provider, FLOW_PLAYLIST_ID, "Flow", image_url=cover)
-            )
-        made_for_me_items.extend(await self._get_smart_tracklist_playlists())
-        if made_for_me_items:
-            result.append(
-                RecommendationFolder(
-                    item_id="made_for_you",
-                    provider=self.instance_id,
-                    name=BROWSE_MADE_FOR_YOU,
-                    translation_key="made_for_you",
-                    items=UniqueList(made_for_me_items),
-                )
-            )
-
     def _add_recommended_tracks(
         self,
         result: list[RecommendationFolder],
@@ -779,7 +817,7 @@ class DeezerBrowseManager:
 
     # -- Recently played (shared by browse and recommendations) --
 
-    @use_cache(3600)
+    @use_cache(300)
     async def _get_recently_played_items(self) -> list[MediaItemType]:
         """Get recently played items (cached)."""
         result = await self.provider.gql_client.get_recently_played(first=50)
@@ -873,7 +911,7 @@ class DeezerBrowseManager:
         if page > 0:
             return []
         if prov_playlist_id == FLOW_PLAYLIST_ID:
-            return await self._get_flow_tracks()
+            return await self._get_flow_config_tracks(DEFAULT_FLOW_CONFIG_ID)
         if prov_playlist_id == RECOMMENDED_TRACKS_PLAYLIST_ID:
             return await self._get_recommended_tracks()
         if prov_playlist_id == TOP_CHARTS_PLAYLIST_ID:
@@ -921,25 +959,6 @@ class DeezerBrowseManager:
                 )
         return playlists
 
-    async def _get_flow_tracks(self) -> list[Track]:
-        """Get a fresh batch of personalized Flow tracks."""
-        result = await self.provider.gql_client.get_flow_batch()
-        if result is None or result.flow is None:
-            return []
-        seen: set[str] = set()
-        tracks: list[Track] = []
-        for batch in (
-            result.flow.batch_1,
-            result.flow.batch_2,
-            result.flow.batch_3,
-            result.flow.batch_4,
-        ):
-            for ft in batch:
-                if ft.track is not None and ft.track.id not in seen:
-                    seen.add(ft.track.id)
-                    tracks.append(parse_track(self.provider, ft.track))
-        return tracks
-
     @use_cache(3600)
     async def _get_recommended_tracks(self) -> list[Track]:
         """Get cached recommended tracks (hot tracks)."""
@@ -971,21 +990,22 @@ class DeezerBrowseManager:
 
     async def _get_flow_config_tracks(self, config_id: str) -> list[Track]:
         """
-        Get a fresh batch of tracks for a mood/genre Flow config.
+        Get fresh batches of tracks for a Flow config, merged deduplicated.
 
-        :param config_id: The Flow config identifier (e.g. "happy", "chill", "genre-rock").
+        :param config_id: The Flow config identifier
+            (e.g. "default", "happy", "chill", "genre-rock").
         """
         seen: set[str] = set()
         tracks: list[Track] = []
-        for _ in range(4):
+        for _ in range(FLOW_BATCH_COUNT):
             result = await self.provider.gql_client.get_flow_config_tracks(flow_config_id=config_id)
-            if result is None:
+            if result is None or not result.tracks:
                 break
             for ft in result.tracks:
                 if ft.track is not None and ft.track.id not in seen:
                     seen.add(ft.track.id)
                     tracks.append(parse_track(self.provider, ft.track))
-        return tracks
+        return filter_tracks(tracks)
 
     @use_cache(3600)
     async def _get_smart_tracklist_tracks(self, tracklist_id: str) -> list[Track]:
@@ -1033,9 +1053,9 @@ class DeezerBrowseManager:
         tracklist = group.suggested_tracklist.tracklist
         if tracklist is None:
             return []
-        return [
-            parse_track(self.provider, edge.node) for edge in tracklist.tracks.edges if edge.node
-        ]
+        return filter_tracks(
+            [parse_track(self.provider, edge.node) for edge in tracklist.tracks.edges if edge.node]
+        )
 
     async def _get_shaker_curated_tracks(self, group_id: str) -> list[Track]:
         """
@@ -1087,7 +1107,7 @@ class DeezerBrowseManager:
         cache_key = f"_get_regular_playlist_tracks.{prov_playlist_id}"
         await self.mass.cache.delete(key=cache_key, provider=self.instance_id)
 
-    @use_cache(3600 * 3)
+    @use_cache(60 * 15)
     async def _get_regular_playlist_tracks(self, prov_playlist_id: str) -> list[Track]:
         """Get tracks for regular Deezer playlists (cached)."""
         result = await self.provider.gql_client.get_playlist(playlist_id=prov_playlist_id)
@@ -1102,16 +1122,63 @@ class DeezerBrowseManager:
             if result is None:
                 break
             all_edges.extend(result.tracks.edges)
-        return [
-            parse_track(self.provider, edge.node, position=idx)
-            for idx, edge in enumerate(all_edges, 1)
-            if edge.node is not None
-        ]
+        tracks: list[Track] = []
+        for edge in all_edges:
+            if edge.node is None:
+                continue
+            # count only the returned tracks, so an unavailable one leaves no gap in the positions
+            track = parse_track(self.provider, edge.node, position=len(tracks) + 1)
+            # when the track was added to the playlist, not to the library
+            track.date_added = parse_date(edge.added_at)
+            tracks.append(track)
+        return tracks
 
     @use_cache(3600)
     async def _get_flow_cover(self) -> str | None:
-        """Get the cover URL for the user's Flow."""
-        result = await self.provider.gql_client.get_flow()
-        if result and result.flow and result.flow.cover and result.flow.cover.urls:
-            return str(result.flow.cover.urls[0])
-        return None
+        """Get the cover URL for the user's default Flow."""
+        result = await self.provider.gql_client.get_flow_config_tracks(
+            flow_config_id=DEFAULT_FLOW_CONFIG_ID
+        )
+        return get_flow_config_image(result) if result else None
+
+    async def _fetch_recommendation_payload(self) -> list[RecommendationFolder]:
+        """Fetch the recommendation folders fed by the shared gql recommendations payload."""
+        recs = await self.provider.gql_client.get_recommendations(
+            playlists_first=50,
+            artist_playlists_first=50,
+            new_releases_first=10,
+            artists_first=0,
+            hot_tracks_limit=50,
+        )
+        result: list[RecommendationFolder] = []
+        self._add_recommended_playlists(result, recs)
+        self._add_recommended_artist_playlists(result, recs)
+        self._add_recommended_tracks(result, recs)
+        self._add_new_releases(result, recs)
+        return result
+
+    @use_cache(3600, base_class=RecommendationFolder)
+    async def _get_flow_folders(self) -> list[RecommendationFolder]:
+        """Get the mood and genre flow rows, built from one shared backend fetch (cached)."""
+        result: list[RecommendationFolder] = []
+        await self._add_flow_configs(result)
+        return result
+
+    async def _add_made_for_you(self, result: list[RecommendationFolder]) -> None:
+        """Add Made For You section to recommendations."""
+        made_for_me_items: list[Playlist] = [
+            create_virtual_playlist(
+                self.provider, FLOW_PLAYLIST_ID, "Flow", image_url=await self._get_flow_cover()
+            )
+        ]
+        made_for_me_items.extend(await self._get_smart_tracklist_playlists())
+        if made_for_me_items:
+            result.append(
+                RecommendationFolder(
+                    item_id="made_for_you",
+                    provider=self.instance_id,
+                    name=BROWSE_MADE_FOR_YOU,
+                    translation_key="made_for_you",
+                    items=UniqueList(made_for_me_items),
+                )
+            )

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 
 from music_assistant.providers.sonic_similarity.constants import (
@@ -18,7 +20,7 @@ from music_assistant.providers.sonic_similarity.helpers import (
     format_text_query,
 )
 from music_assistant.providers.sonic_similarity.similarity import Candidate, ScoredCandidate
-from music_assistant.providers.sonic_similarity.vectors import FEATURE_GROUPS
+from music_assistant.providers.sonic_similarity.vectors import FEATURE_GROUPS, normalize_features
 from tests.providers.sonic_similarity.conftest import make_track
 
 if TYPE_CHECKING:
@@ -315,6 +317,54 @@ class TestHandleSimilarReason:
         assert result["items"] == []
 
 
+class TestHandleSimilarSearch:
+    """_handle_similar runs the ANN search in a worker thread against one index snapshot."""
+
+    @pytest.mark.asyncio
+    async def test_search_survives_rebuild_swap(self, make_plugin: Callable[..., Any]) -> None:
+        """A rebuild swapping the index mid-search doesn't change what that search reads."""
+        rng = np.random.default_rng(3)
+        signatures = {("spotify", f"t{i}"): rng.standard_normal(18).tolist() for i in range(30)}
+        plugin = make_plugin(signatures=signatures)
+        index = plugin._make_empty_index()
+        for label, ((provider, item_id), vec) in enumerate(signatures.items(), start=1):
+            plugin._label_map[label] = (item_id, provider)
+            normalized = normalize_features(vec, plugin.corpus_means, plugin.corpus_stds)
+            index.add(label, np.array(normalized, dtype=np.float32))
+        plugin._search_index = index
+
+        loop_thread = threading.get_ident()
+        search_threads: list[int] = []
+        run_ann_search = plugin._run_ann_search
+
+        def _rebuild_lands_mid_search(ctx: Any) -> Any:
+            search_threads.append(threading.get_ident())
+            plugin._search_index = None
+            plugin._label_map = {}
+            plugin._signature_cache = {}
+            return run_ann_search(ctx)
+
+        plugin._run_ann_search = _rebuild_lands_mid_search
+        # zero genre/era weights skip the library metadata rerank
+        result = await plugin._handle_similar(
+            item_id="t0",
+            seed_provider="spotify",
+            limit=5,
+            include_group_distances=True,
+            genre_weight=0,
+            era_weight=0,
+        )
+
+        assert search_threads
+        assert search_threads[0] != loop_thread
+        assert result["analyzed"] is True
+        returned = [item["item_id"] for item in result["items"]]
+        assert len(returned) == 5
+        assert "t0" not in returned
+        assert all(item["provider"] == "spotify" for item in result["items"])
+        assert all("group_distances" in item for item in result["items"])
+
+
 def _track_with_metadata(
     item_id: str,
     *,
@@ -344,76 +394,62 @@ class TestApplyMetadataFilters:
 
     @pytest.mark.asyncio
     async def test_no_filters_returns_input_unchanged(
-        self, make_plugin: Callable[..., Any], mock_mass: MagicMock
+        self, make_plugin: Callable[..., Any]
     ) -> None:
         """With no filter_genres and no exclude_artists the input passes through."""
         plugin = make_plugin(signatures={("spotify", "a"): [0.1] * 18})
         cands = [_make_candidate("a"), _make_candidate("b")]
 
-        result = await plugin._apply_metadata_filters(cands)
+        result = await plugin._apply_metadata_filters(cands, {})
 
         assert result == cands
-        # No resolution work should happen on the no-filter early return.
-        mock_mass.music.tracks.get.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_genre_filter_drops_non_matching(
-        self, make_plugin: Callable[..., Any], mock_mass: MagicMock
-    ) -> None:
+    async def test_genre_filter_drops_non_matching(self, make_plugin: Callable[..., Any]) -> None:
         """Candidates without overlapping genres are dropped."""
         plugin = make_plugin(signatures={("spotify", "a"): [0.1] * 18})
-        mock_mass.music.tracks.get = AsyncMock(
-            side_effect=[
-                _track_with_metadata("a", genres=["Rock", "Indie"]),
-                _track_with_metadata("b", genres=["Pop"]),
-            ]
-        )
+        resolved = {
+            ("a", "spotify"): _track_with_metadata("a", genres=["Rock", "Indie"]),
+            ("b", "spotify"): _track_with_metadata("b", genres=["Pop"]),
+        }
 
         result = await plugin._apply_metadata_filters(
             [_make_candidate("a"), _make_candidate("b")],
+            resolved,
             filter_genres=["rock"],
         )
 
         assert [c.item_id for c in result] == ["a"]
 
     @pytest.mark.asyncio
-    async def test_artist_exclusion_drops_matching(
-        self, make_plugin: Callable[..., Any], mock_mass: MagicMock
-    ) -> None:
+    async def test_artist_exclusion_drops_matching(self, make_plugin: Callable[..., Any]) -> None:
         """Candidates whose artist is in exclude_artists are dropped (case-insensitive)."""
         plugin = make_plugin(signatures={("spotify", "a"): [0.1] * 18})
-        mock_mass.music.tracks.get = AsyncMock(
-            side_effect=[
-                _track_with_metadata("a", artist_names=("Banned Artist",)),
-                _track_with_metadata("b", artist_names=("Other Artist",)),
-            ]
-        )
+        resolved = {
+            ("a", "spotify"): _track_with_metadata("a", artist_names=("Banned Artist",)),
+            ("b", "spotify"): _track_with_metadata("b", artist_names=("Other Artist",)),
+        }
 
         result = await plugin._apply_metadata_filters(
             [_make_candidate("a"), _make_candidate("b")],
+            resolved,
             exclude_artists=["banned artist"],
         )
 
         assert [c.item_id for c in result] == ["b"]
 
     @pytest.mark.asyncio
-    async def test_unresolved_tracks_are_dropped(
-        self, make_plugin: Callable[..., Any], mock_mass: MagicMock
-    ) -> None:
+    async def test_unresolved_tracks_are_dropped(self, make_plugin: Callable[..., Any]) -> None:
         """Candidates whose track resolve returned None are silently dropped."""
-        from music_assistant_models.errors import MusicAssistantError  # noqa: PLC0415
-
         plugin = make_plugin(signatures={("spotify", "a"): [0.1] * 18})
-
-        async def _fake_get(item_id: str, _provider: str, **_kwargs: Any) -> MagicMock:
-            if item_id == "a":
-                raise MusicAssistantError("nope")
-            return _track_with_metadata("b", genres=["rock"])
-
-        mock_mass.music.tracks.get = AsyncMock(side_effect=_fake_get)
+        resolved = {
+            ("a", "spotify"): None,  # unresolved miss
+            ("b", "spotify"): _track_with_metadata("b", genres=["rock"]),
+        }
 
         result = await plugin._apply_metadata_filters(
             [_make_candidate("a"), _make_candidate("b")],
+            resolved,
             filter_genres=["rock"],
         )
 
@@ -434,7 +470,7 @@ class TestApplyMetadataReranking:
         mock_mass.music.tracks.get = AsyncMock(side_effect=MusicAssistantError("seed missing"))
         cands = [_make_candidate("a", distance=0.5)]
 
-        result = await plugin._apply_metadata_reranking(["seed"], cands, {"genre": 1.0})
+        result = await plugin._apply_metadata_reranking(["seed"], cands, {"genre": 1.0}, {})
 
         assert result == cands
 
@@ -444,12 +480,13 @@ class TestApplyMetadataReranking:
     ) -> None:
         """A candidate sharing all genres with the seed gets a negative bonus."""
         plugin = make_plugin(signatures={("spotify", "seed"): [0.1] * 18})
-        seed = _track_with_metadata("seed", genres=["rock", "indie"])
-        cand_track = _track_with_metadata("a", genres=["rock", "indie"])
-        mock_mass.music.tracks.get = AsyncMock(side_effect=[seed, cand_track])
+        mock_mass.music.tracks.get = AsyncMock(
+            return_value=_track_with_metadata("seed", genres=["rock", "indie"])
+        )
+        resolved = {("a", "spotify"): _track_with_metadata("a", genres=["rock", "indie"])}
 
         result = await plugin._apply_metadata_reranking(
-            ["seed"], [_make_candidate("a", distance=0.5)], {"genre": 1.0}
+            ["seed"], [_make_candidate("a", distance=0.5)], {"genre": 1.0}, resolved
         )
 
         # Full overlap (jaccard = 1.0) with weight 1.0 → bonus = -METADATA_BONUS_SCALE
@@ -461,12 +498,13 @@ class TestApplyMetadataReranking:
     ) -> None:
         """genre/era weights of 0 produce no rerank bonus even with full overlap."""
         plugin = make_plugin(signatures={("spotify", "seed"): [0.1] * 18})
-        seed = _track_with_metadata("seed", genres=["rock"])
-        cand_track = _track_with_metadata("a", genres=["rock"])
-        mock_mass.music.tracks.get = AsyncMock(side_effect=[seed, cand_track])
+        mock_mass.music.tracks.get = AsyncMock(
+            return_value=_track_with_metadata("seed", genres=["rock"])
+        )
+        resolved = {("a", "spotify"): _track_with_metadata("a", genres=["rock"])}
 
         result = await plugin._apply_metadata_reranking(
-            ["seed"], [_make_candidate("a", distance=0.5)], {"genre": 0.0, "era": 0.0}
+            ["seed"], [_make_candidate("a", distance=0.5)], {"genre": 0.0, "era": 0.0}, resolved
         )
 
         assert result[0].distance == pytest.approx(0.5)
@@ -477,15 +515,19 @@ class TestApplyMetadataReranking:
     ) -> None:
         """After rerank, candidates are sorted by the new distance ascending."""
         plugin = make_plugin(signatures={("spotify", "seed"): [0.1] * 18})
-        seed = _track_with_metadata("seed", genres=["rock"])
-        cand_a_track = _track_with_metadata("a", genres=["pop"])  # no overlap → no bonus
-        cand_b_track = _track_with_metadata("b", genres=["rock"])  # overlap → bonus
-        mock_mass.music.tracks.get = AsyncMock(side_effect=[seed, cand_a_track, cand_b_track])
+        mock_mass.music.tracks.get = AsyncMock(
+            return_value=_track_with_metadata("seed", genres=["rock"])
+        )
+        resolved = {
+            ("a", "spotify"): _track_with_metadata("a", genres=["pop"]),  # no overlap → no bonus
+            ("b", "spotify"): _track_with_metadata("b", genres=["rock"]),  # overlap → bonus
+        }
 
         result = await plugin._apply_metadata_reranking(
             ["seed"],
             [_make_candidate("a", distance=0.4), _make_candidate("b", distance=0.45)],
             {"genre": 1.0},
+            resolved,
         )
 
         # b started farther (0.45) but got the -0.1 bonus → ends ahead of a (0.4).
@@ -497,12 +539,13 @@ class TestApplyMetadataReranking:
     ) -> None:
         """Even max overlap with weight=1.0 doesn't shift distance more than METADATA_BONUS_SCALE."""
         plugin = make_plugin(signatures={("spotify", "seed"): [0.1] * 18})
-        seed = _track_with_metadata("seed", genres=["rock", "indie", "alt"])
-        cand_track = _track_with_metadata("a", genres=["rock", "indie", "alt"])
-        mock_mass.music.tracks.get = AsyncMock(side_effect=[seed, cand_track])
+        mock_mass.music.tracks.get = AsyncMock(
+            return_value=_track_with_metadata("seed", genres=["rock", "indie", "alt"])
+        )
+        resolved = {("a", "spotify"): _track_with_metadata("a", genres=["rock", "indie", "alt"])}
 
         result = await plugin._apply_metadata_reranking(
-            ["seed"], [_make_candidate("a", distance=0.5)], {"genre": 1.0}
+            ["seed"], [_make_candidate("a", distance=0.5)], {"genre": 1.0}, resolved
         )
 
         shift = 0.5 - result[0].distance

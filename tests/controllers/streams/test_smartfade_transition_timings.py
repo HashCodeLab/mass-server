@@ -10,7 +10,7 @@ Covers the ``CrossfadeTimingInfo`` contract that drives lyrics-sync correctness:
                                                           streamdetails.seek_position)
 
 Pure math tests use a fake ``SmartFade`` subclass that just assigns the test-provided
-timing in its ``_build``. Smart/standard end-to-end behavior is exercised through
+timing in its ``build``. Smart/standard end-to-end behavior is exercised through
 ``SmartFadesMixer.build``.
 """
 
@@ -27,6 +27,7 @@ from music_assistant_models.media_items import AudioFormat
 from music_assistant_models.streamdetails import StreamDetails
 
 import music_assistant.controllers.streams.smart_fades.mixer as mixer_module
+from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.controllers.streams.smart_fades.fades import (
     CrossfadeTimingInfo,
     SmartCrossFade,
@@ -35,10 +36,9 @@ from music_assistant.controllers.streams.smart_fades.fades import (
     StandardCrossFade,
 )
 from music_assistant.controllers.streams.smart_fades.filters import (
-    CrossfadeFilter,
     FadeOutTrimFilter,
-    FrequencySweepFilter,
     GradualTimeStretchFilter,
+    StreamingCrossfadeFilter,
 )
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.smart_fades.mixer import SmartFadesMixer
@@ -95,7 +95,7 @@ def _analysis(
     duration: float | None = None,
     rms_energy: np.ndarray | None = None,
 ) -> AudioAnalysisData:
-    """Synthetic analysis data with enough beats for SmartCrossFade._build() to succeed."""
+    """Synthetic analysis data with enough beats for SmartCrossFade.build() to succeed."""
     interval = 60.0 / bpm  # seconds per beat
     # When an explicit duration is given, generate beats spanning the full track so the
     # buffer-local shift (duration - 45s) leaves real beats inside the 45s window.
@@ -109,20 +109,40 @@ def _analysis(
     return AudioAnalysisData(
         duration=duration,
         bpm=bpm,
-        beats=beats,
-        downbeats=downbeats,
-        rms_energy=rms_energy,
+        beats=beats.tolist(),
+        downbeats=downbeats.tolist(),
+        rms_energy=rms_energy.tolist() if rms_energy is not None else None,
     )
 
 
+def _with_vocal_activity(
+    analysis: AudioAnalysisData,
+    windows: list[tuple[float, float]],
+) -> AudioAnalysisData:
+    """
+    Add a valid 1800-bin vocal probability timeline to an analysis row.
+
+    :param analysis: Analysis row to update.
+    :param windows: Vocal windows in full-track media seconds.
+    """
+    assert analysis.duration is not None
+    frame_duration = analysis.duration / 1800
+    probabilities = [0.0] * 1800
+    for start, end in windows:
+        for index in range(int(start / frame_duration), int(end / frame_duration)):
+            probabilities[index] = 0.9
+    analysis.vocal_activity = probabilities
+    return analysis
+
+
 class _FixedTimingFade(SmartFade):
-    """Test-only SmartFade whose _build just assigns a caller-provided timing."""
+    """Test-only SmartFade whose build just assigns a caller-provided timing."""
 
     def __init__(self, timing: CrossfadeTimingInfo) -> None:
         super().__init__(logging.getLogger("test_fixed_timing_fade"))
         self._fixed_timing = timing
 
-    def _build(
+    def build(
         self,
         fade_out_bytes_len: int,
         fade_in_bytes_len: int,
@@ -155,7 +175,7 @@ class TestCrossfadeTimingInfo:
         assert timing.post_crossfade_duration == 4.0
 
     def test_default_values(self) -> None:
-        """All fields default to 0.0 so _build can populate them incrementally."""
+        """All fields default to 0.0 so build can populate them incrementally."""
         timing = CrossfadeTimingInfo()
         assert timing.pre_crossfade_duration == 0.0
         assert timing.crossfade_duration == 0.0
@@ -164,12 +184,12 @@ class TestCrossfadeTimingInfo:
 
 
 # ---------------------------------------------------------------------------
-# StandardCrossFade._build — timing math via the real subclass
+# StandardCrossFade.build — timing math via the real subclass
 # ---------------------------------------------------------------------------
 
 
 class TestStandardCrossFadeBuild:
-    """StandardCrossFade._build must produce the expected timing for given inputs."""
+    """StandardCrossFade.build must produce the expected timing for given inputs."""
 
     def _build(
         self,
@@ -178,7 +198,7 @@ class TestStandardCrossFadeBuild:
         fade_in_seconds: float,
     ) -> CrossfadeTimingInfo:
         fade = StandardCrossFade(logger=logging.getLogger(), crossfade_duration=crossfade_duration)
-        fade._build(_seconds(fade_out_seconds), _seconds(fade_in_seconds), PCM)
+        fade.build(_seconds(fade_out_seconds), _seconds(fade_in_seconds), PCM)
         return fade.timing_info
 
     def test_symmetric_buffers(self) -> None:
@@ -213,18 +233,18 @@ class TestStandardCrossFadeBuild:
         assert timing.post_crossfade_duration == pytest.approx(17.0)
 
     def test_filter_duration_matches_clamped_timing(self) -> None:
-        """The acrossfade filter must use the clamped duration, not the configured one."""
+        """The crossfade filter must use the clamped duration, not the configured one."""
         fade = StandardCrossFade(logger=logging.getLogger(), crossfade_duration=10.0)
         # only 6s of (stripped) fade-out audio available
-        fade._build(_seconds(6), _seconds(45), PCM)
+        fade.build(_seconds(6), _seconds(45), PCM)
         assert fade.timing_info.crossfade_duration == pytest.approx(6.0)
         crossfade_filter = fade.filters[0]
-        assert isinstance(crossfade_filter, CrossfadeFilter)
+        assert isinstance(crossfade_filter, StreamingCrossfadeFilter)
         assert crossfade_filter.crossfade_samples == int(6.0 * PCM.sample_rate)
 
     def test_fractional_overlap_keeps_filter_aligned_to_buffer(self) -> None:
         """
-        A non-integer clamped overlap keeps acrossfade ``ns=`` aligned to the buffer.
+        A non-integer clamped overlap keeps the filter's sample count aligned to the buffer.
 
         Regression for the silent "FFmpeg produced no output" fallback: a fractional
         effective crossfade made the byte slice a fraction of a sample shorter than the
@@ -235,12 +255,12 @@ class TestStandardCrossFadeBuild:
         # whole number of seconds, so the effective crossfade stays fractional
         fade_out_len = _seconds(6.3333) // frame_size * frame_size
         fade = StandardCrossFade(logger=logging.getLogger(), crossfade_duration=10.0)
-        fade._build(fade_out_len, _seconds(45), PCM)
+        fade.build(fade_out_len, _seconds(45), PCM)
         crossfade_filter = fade.filters[0]
-        assert isinstance(crossfade_filter, CrossfadeFilter)
+        assert isinstance(crossfade_filter, StreamingCrossfadeFilter)
         # the source-of-truth byte size is frame-aligned ...
         assert fade.crossfade_size % frame_size == 0
-        # ... and the acrossfade sample count is exactly that buffer, in samples
+        # ... and the filter's sample count is exactly that buffer, in samples
         assert crossfade_filter.crossfade_samples == fade.crossfade_size // frame_size
         # the timing duration round-trips from the same integer, never the other way
         assert fade.timing_info.crossfade_duration == pytest.approx(
@@ -275,7 +295,7 @@ class TestStandardCrossFadeApplySlicing:
 
         monkeypatch.setattr(SmartFade, "apply", fake_base_apply)
         fade = StandardCrossFade(logger=logging.getLogger(), crossfade_duration=10.0)
-        fade._build(_seconds(6), _seconds(45), PCM)
+        fade.build(_seconds(6), _seconds(45), PCM)
         chunks = [
             chunk async for chunk in fade.apply(b"\x00" * _seconds(6), b"\x00" * _seconds(45), PCM)
         ]
@@ -288,10 +308,11 @@ class TestStandardCrossFadeApplySlicing:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """
-        apply() must feed the base mixer exactly the acrossfade ``ns=`` sample count.
+        apply() must feed the base mixer exactly the filter's sample count.
 
-        Otherwise ffmpeg's acrossfade receives fewer samples than requested and emits
-        nothing — the silent crossfade failure this regression guards against.
+        Otherwise ffmpeg receives fewer samples than the filter was built for and the
+        overlap comes out short — the silent crossfade failure this regression guards
+        against.
         """
         captured: dict[str, bytes] = {}
 
@@ -311,9 +332,9 @@ class TestStandardCrossFadeApplySlicing:
         # frame-aligned like a real PCM buffer, but a fractional number of seconds
         fade_out_len = _seconds(6.3333) // frame_size * frame_size
         fade = StandardCrossFade(logger=logging.getLogger(), crossfade_duration=10.0)
-        fade._build(fade_out_len, _seconds(45), PCM)
+        fade.build(fade_out_len, _seconds(45), PCM)
         crossfade_filter = fade.filters[0]
-        assert isinstance(crossfade_filter, CrossfadeFilter)
+        assert isinstance(crossfade_filter, StreamingCrossfadeFilter)
         assert crossfade_filter.crossfade_samples is not None
         async for _ in fade.apply(b"\x00" * fade_out_len, b"\x11" * _seconds(45), PCM):
             pass
@@ -323,7 +344,7 @@ class TestStandardCrossFadeApplySlicing:
 
     @pytest.mark.asyncio
     async def test_apply_before_build_fails_fast(self) -> None:
-        """apply() without a prior _build() must error, not silently hard-cut."""
+        """apply() without a prior build() must error, not silently hard-cut."""
         fade = StandardCrossFade(logger=logging.getLogger(), crossfade_duration=10.0)
         with pytest.raises(RuntimeError, match="not built"):
             async for _ in fade.apply(b"\x00" * _seconds(5), b"\x11" * _seconds(5), PCM):
@@ -347,7 +368,7 @@ class TestStandardCrossFadeApplySlicing:
 
         fade = StandardCrossFade(logger=logging.getLogger(), crossfade_duration=10.0)
         # fade_out_bytes_len=0 → effective_cf = min(10, 0, 45) = 0 → crossfade_duration == 0
-        fade._build(0, _seconds(45), PCM)
+        fade.build(0, _seconds(45), PCM)
         assert fade.timing_info.crossfade_duration == 0.0
 
         fade_out_data = b"\x00" * _seconds(5)
@@ -418,7 +439,7 @@ class TestLyricsSyncInvariants:
             post_crossfade_duration=4.0,
         )
         fade = _FixedTimingFade(original)
-        fade._build(0, 0, PCM)
+        fade.build(0, 0, PCM)
         assert fade.timing_info == original
 
 
@@ -484,10 +505,8 @@ class TestMixerBuild:
         #   PRE + CF == rendered_fade_out_seconds  (A's audio fully accounted for)
         #   TRIM + CF + POST == fade_in_seconds    (B's audio fully accounted for)
         # When time-stretch is active, rendered_fade_out_seconds < buffer_duration because
-        # rubberband compresses the tail; savings are computed via _stretch_savings_until.
-        rendered_fade_out_seconds = fade.effective_end - fade._stretch_savings_until(
-            fade.effective_end
-        )
+        # rubberband compresses the tail; savings come from the plan's TempoPlan.
+        rendered_fade_out_seconds = fade.effective_end - _savings_until(fade, fade.effective_end)
         fade_in_seconds = float(SMART_CROSSFADE_DURATION)
         assert timing.pre_crossfade_duration + timing.crossfade_duration == pytest.approx(
             rendered_fade_out_seconds, abs=0.05
@@ -644,6 +663,121 @@ class TestMixerBuild:
         assert smart_fade.trailing_silence_bytes == _seconds(5)
 
     @pytest.mark.asyncio
+    async def test_smart_fallback_retains_an_audible_outgoing_vocal(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Validated FireRed activity extends a fallback trim only within audible RMS energy."""
+
+        async def fake_strip(audio_data: bytes, **_kwargs: object) -> bytes:
+            return audio_data[: _seconds(30)]
+
+        def fail_smart_build(*_args: object, **_kwargs: object) -> None:
+            raise SmartFadeNotApplicable("forced fallback")
+
+        monkeypatch.setattr(mixer_module, "strip_silence", fake_strip)
+        monkeypatch.setattr(SmartCrossFade, "build", fail_smart_build)
+        outgoing = _with_vocal_activity(
+            _analysis(
+                120.0,
+                duration=240.0,
+                rms_energy=_rms_with_silent_tail(240.0, 5.0),
+            ),
+            [(228.0, 232.0)],
+        )
+        mixer = _make_mixer({"a": outgoing, "b": _analysis(120.0, duration=240.0)})
+
+        fade = await mixer.build(
+            fade_in_streamdetails=_streamdetails("b"),
+            fade_out_streamdetails=_streamdetails("a"),
+            pcm_format=PCM,
+            standard_crossfade_duration=10,
+            mode=CrossfadeMode.SMART_CROSSFADE,
+            fade_out_data=b"\x00" * _seconds(45),
+            fade_in_bytes_len=_seconds(45),
+        )
+
+        assert isinstance(fade, StandardCrossFade)
+        retained_seconds = (_seconds(45) - fade.trailing_silence_bytes) / SAMPLE_SIZE
+        assert retained_seconds == pytest.approx(37.75, abs=1 / PCM.sample_rate)
+
+    @pytest.mark.asyncio
+    async def test_smart_fallback_invalid_vocal_data_matches_missing_data(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Missing and stale vocal metadata keep the exact standard silence trim."""
+
+        async def fake_strip(audio_data: bytes, **_kwargs: object) -> bytes:
+            return audio_data[: _seconds(30)]
+
+        def fail_smart_build(*_args: object, **_kwargs: object) -> None:
+            raise SmartFadeNotApplicable("forced fallback")
+
+        monkeypatch.setattr(mixer_module, "strip_silence", fake_strip)
+        monkeypatch.setattr(SmartCrossFade, "build", fail_smart_build)
+        missing = _analysis(120.0, duration=240.0, rms_energy=_rms_with_silent_tail(240.0, 5.0))
+        stale = _analysis(120.0, duration=240.0, rms_energy=_rms_with_silent_tail(240.0, 5.0))
+        stale.vocal_activity = {  # type: ignore[assignment]
+            "model": "firered_aed",
+            "frame_duration": 0.1,
+            "probabilities": [0.9] * 2400,
+        }
+
+        trims: list[int] = []
+        for outgoing in (missing, stale):
+            mixer = _make_mixer({"a": outgoing, "b": _analysis(120.0, duration=240.0)})
+            fade = await mixer.build(
+                fade_in_streamdetails=_streamdetails("b"),
+                fade_out_streamdetails=_streamdetails("a"),
+                pcm_format=PCM,
+                standard_crossfade_duration=10,
+                mode=CrossfadeMode.SMART_CROSSFADE,
+                fade_out_data=b"\x00" * _seconds(45),
+                fade_in_bytes_len=_seconds(45),
+            )
+            assert isinstance(fade, StandardCrossFade)
+            trims.append(fade.trailing_silence_bytes)
+
+        assert trims == [_seconds(15), _seconds(15)]
+
+    @pytest.mark.asyncio
+    async def test_smart_fallback_caps_vocal_retention_at_the_rms_boundary(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """FireRed cannot restore a long low-energy tail beyond the audible RMS boundary."""
+
+        async def fake_strip(audio_data: bytes, **_kwargs: object) -> bytes:
+            return audio_data[: _seconds(20)]
+
+        def fail_smart_build(*_args: object, **_kwargs: object) -> None:
+            raise SmartFadeNotApplicable("forced fallback")
+
+        monkeypatch.setattr(mixer_module, "strip_silence", fake_strip)
+        monkeypatch.setattr(SmartCrossFade, "build", fail_smart_build)
+        outgoing = _with_vocal_activity(
+            _analysis(
+                120.0,
+                duration=240.0,
+                rms_energy=_rms_with_silent_tail(240.0, 20.0),
+            ),
+            [(225.0, 235.0)],
+        )
+        mixer = _make_mixer({"a": outgoing, "b": _analysis(120.0, duration=240.0)})
+
+        fade = await mixer.build(
+            fade_in_streamdetails=_streamdetails("b"),
+            fade_out_streamdetails=_streamdetails("a"),
+            pcm_format=PCM,
+            standard_crossfade_duration=10,
+            mode=CrossfadeMode.SMART_CROSSFADE,
+            fade_out_data=b"\x00" * _seconds(45),
+            fade_in_bytes_len=_seconds(45),
+        )
+
+        assert isinstance(fade, StandardCrossFade)
+        retained_seconds = (_seconds(45) - fade.trailing_silence_bytes) / SAMPLE_SIZE
+        assert retained_seconds == pytest.approx(20.0)
+
+    @pytest.mark.asyncio
     async def test_standard_mode_fully_silent_tail(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A fully silent tail — timing collapses to zero; trailing_silence_bytes is the full input."""
 
@@ -776,7 +910,7 @@ class TestSilenceAwareAnchoring:
             ),
             fade_in_analysis=_analysis(bpm=120.0, duration=duration),
         )
-        fade._build(_seconds(45), _seconds(45), PCM)
+        fade.build(_seconds(45), _seconds(45), PCM)
         return fade
 
     def test_silent_tail_moves_the_anchor(self) -> None:
@@ -826,11 +960,11 @@ class TestSilenceAwareAnchoring:
         partial_bytes = int(PCM.pcm_sample_size * 44.3)
         frame_size = (PCM.bit_depth // 8) * PCM.channels
         partial_bytes = (partial_bytes // frame_size) * frame_size
-        fade._build(partial_bytes, _seconds(45), PCM)
+        fade.build(partial_bytes, _seconds(45), PCM)
         buffer_duration = partial_bytes / PCM.pcm_sample_size
         # beats are on a strict 0.5s grid from t=0 in the analysis fixture;
         # in real buffer coordinates each beat must satisfy
-        # (beat + duration - buffer_duration) % 0.5 == 0
+        # (beat + duration - buffer_duration) % 0.5 == 0  # noqa: ERA001
         offset = duration - buffer_duration
         for beat in fade.fade_out_beats[:8]:
             track_pos = beat + offset
@@ -865,10 +999,112 @@ class TestSilenceAwareAnchoring:
             # 115 vs 120 BPM is within the stretch threshold, so the tempo ramp is active
             fade_in_analysis=_analysis(bpm=115.0, duration=duration),
         )
-        fade._build(_seconds(45), _seconds(45), PCM)
+        fade.build(_seconds(45), _seconds(45), PCM)
         assert fade.timing_info.crossfade_duration <= fade.effective_end + 1e-6
         # the capped crossfade consumes the whole audible tail, so the stretch is skipped
         assert not any(isinstance(f, GradualTimeStretchFilter) for f in fade.filters)
+
+
+def _rms_with_mastered_fade(
+    track_duration: float, fade_start: float, fade_end: float
+) -> np.ndarray:
+    """Steady energy with the record's own gradual fade-out between the given media times."""
+    bins = np.full(1800, 0.5, dtype=np.float32)
+    bin_seconds = track_duration / 1800
+    t = (np.arange(1800) + 0.5) * bin_seconds
+    ramp = 0.5 * (1.0 - (t - fade_start) / (fade_end - fade_start)) + 0.0005
+    return np.where(t < fade_start, bins, np.where(t >= fade_end, 0.0005, ramp)).astype(np.float32)
+
+
+class TestQuickFadeMasteredFadeDeadZone:
+    """
+    A mastered fade-out under a quick-fade tier lands in the audible-trim dead zone.
+
+    The 70% mix-out floor anchors mid-fade while the 5% audible floor sits
+    several seconds later; every quick-fade rung is far shorter than that gap,
+    so AudibleTrimPolicy rejects the entire main candidate set. The rescue
+    pass (ungated trim-closing ladder plus rescue rungs) then ships a
+    late-anchored fade.
+    """
+
+    def _build_fade(
+        self, caplog: pytest.LogCaptureFixture, level: int = logging.DEBUG
+    ) -> SmartCrossFade:
+        duration = 240.0
+        fade = SmartCrossFade(
+            logger=LOGGER,
+            fade_out_analysis=_analysis(
+                bpm=128.0,
+                duration=duration,
+                # the record fades itself out over 229s..237s: mix-out (70% floor)
+                # anchors near 231s while audible content (5% floor) runs to ~237s
+                rms_energy=_rms_with_mastered_fade(duration, 229.0, 237.0),
+            ),
+            # 17.2% BPM gap: QUICK_FADE with the [2, 1] rung ladder (3.75s / 1.88s)
+            fade_in_analysis=_analysis(bpm=150.0, duration=duration),
+        )
+        with caplog.at_level(level):
+            fade.build(_seconds(45), _seconds(45), PCM)
+        return fade
+
+    def test_main_pass_rejects_every_cut_on_the_trim_guard_alone(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Every main-pass cut dies on the one guard; the rescue pass ships the fade."""
+        self._build_fade(caplog)
+        # both cuts and two dressed transitions die on the trim guard; the surviving
+        # dressed transitions never win the main pass on their own
+        assert (
+            "no blend or cut survives (segues=0 dressed=6 of 10 candidates; rejected: "
+            "audible trim exceeds a short fade's own duration x4); none wins on its own"
+            in caplog.text
+        )
+        assert "source=rescue-anchor (rescue pass)" in caplog.text
+
+    def test_rescue_ships_a_late_anchored_chain_within_the_trim_bound(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The shipped chain anchors near the audible end, honoring the short-fade trim bound."""
+        fade = self._build_fade(caplog)
+        # rescue anchor: last protective downbeat at/after audio_end - 2 bars (128 BPM)
+        assert fade.effective_end == pytest.approx(41.25, abs=0.05)
+        assert isinstance(fade.filters[0], FadeOutTrimFilter)
+        assert fade.filters[0].fadeout_end_pos == pytest.approx(fade.effective_end)
+        # the guard's own invariant holds on the shipped plan: audible material
+        # dropped past the anchor stays within the overlap length (~41.67s RMS boundary)
+        audible_trim = 41.67 - fade.effective_end
+        assert audible_trim <= fade.timing_info.crossfade_duration + 1e-6
+
+    def test_rescue_pass_scores_trim_closing_candidates(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The rescue pass runs the audible-end ladder ungated, so the selector scores it."""
+        self._build_fade(caplog, level=VERBOSE_LOG_LEVEL)
+        assert "source=trim-closing-anchor" in caplog.text
+
+    def test_trim_closing_wins_when_the_ladder_outgrows_the_rescue_rung(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A 4-bar dead zone ships the audible-end ladder rung, not the capped rescue rung."""
+        duration = 240.0
+        fade = SmartCrossFade(
+            logger=LOGGER,
+            fade_out_analysis=_analysis(
+                bpm=128.0,
+                duration=duration,
+                # longer mastered fade: the 7.78s trim gap exceeds even the 4-bar
+                # rung (7.5s) yet stays under the trim-closing generator's 8s gate
+                rms_energy=_rms_with_mastered_fade(duration, 228.4, 238.9),
+            ),
+            # 9.4% BPM gap: QUICK_FADE with the [4, 2, 1] rung ladder
+            fade_in_analysis=_analysis(bpm=140.0, duration=duration),
+        )
+        with caplog.at_level(logging.DEBUG):
+            fade.build(_seconds(45), _seconds(45), PCM)
+        assert "source=trim-closing-anchor (rescue pass)" in caplog.text
+        # the audible-end anchor keeps the full 4-bar overlap and trims nothing audible
+        assert fade.effective_end == pytest.approx(43.40, abs=0.05)
+        assert fade.timing_info.crossfade_duration == pytest.approx(7.78, abs=0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -876,8 +1112,19 @@ class TestSilenceAwareAnchoring:
 # ---------------------------------------------------------------------------
 
 
+def _savings_until(fade: SmartCrossFade, t: float) -> float:
+    """Rendered-time savings of the built fade's tempo plan up to input time t."""
+    assert fade.plan is not None
+    return fade.plan.tempo_plan.savings_until(t)
+
+
 class TestStretchSavings:
-    """Rendered-time savings from the stretch must reach timing and the sweep."""
+    """
+    Rendered-time savings from the stretch must reach the timing bookkeeping.
+
+    The savings integration math itself is unit-tested on TempoPlan in
+    tests/controllers/streams/smart_fades/test_models.py.
+    """
 
     def _stretched_fade(self) -> SmartCrossFade:
         duration = 240.0
@@ -887,61 +1134,14 @@ class TestStretchSavings:
             fade_out_analysis=_analysis(bpm=120.0, duration=duration),
             fade_in_analysis=_analysis(bpm=124.8, duration=duration),
         )
-        fade._build(_seconds(45), _seconds(45), PCM)
+        fade.build(_seconds(45), _seconds(45), PCM)
         return fade
-
-    def _fadeout_sweep(self, fade: SmartCrossFade) -> FrequencySweepFilter:
-        return next(
-            f
-            for f in fade.filters
-            if isinstance(f, FrequencySweepFilter) and f.stream_type == "fadeout"
-        )
-
-    def test_savings_until_integrates_piecewise(self) -> None:
-        """_stretch_savings_until integrates savings piecewise over the step list."""
-        fade = SmartCrossFade(
-            logger=LOGGER,
-            fade_out_analysis=_analysis(bpm=120.0),
-            fade_in_analysis=_analysis(bpm=120.0),
-        )
-        fade.tempo_steps = [(35.0, 1.0), (40.0, 1.05)]
-        assert fade._stretch_savings_until(35.0) == 0.0
-        assert fade._stretch_savings_until(40.0) == 0.0  # ratio 1.0 segment saves nothing
-        expected = 5.0 * (1.0 - 1.0 / 1.05)
-        assert fade._stretch_savings_until(45.0) == pytest.approx(expected)
-
-    def test_savings_until_handles_slowdown(self) -> None:
-        """A ratio below 1.0 lengthens the rendered stream, so savings go negative."""
-        fade = SmartCrossFade(
-            logger=LOGGER,
-            fade_out_analysis=_analysis(bpm=120.0),
-            fade_in_analysis=_analysis(bpm=120.0),
-        )
-        fade.tempo_steps = [(35.0, 1.0), (40.0, 0.95)]
-        expected = 5.0 * (1.0 - 1.0 / 0.95)
-        assert expected < 0.0
-        assert fade._stretch_savings_until(45.0) == pytest.approx(expected)
-
-    def test_savings_counts_pre_step_span_at_first_ratio(self) -> None:
-        """The span before the first step runs at the first step's ratio, not 1.0."""
-        # rubberband is initialized at tempo_steps[0][1] from t=0, so a single
-        # step at ts>0 with ratio != 1 stretches the whole stream from the start
-        fade = SmartCrossFade(
-            logger=LOGGER,
-            fade_out_analysis=_analysis(bpm=120.0),
-            fade_in_analysis=_analysis(bpm=120.0),
-        )
-        fade.tempo_steps = [(20.0, 1.004)]
-        assert fade._stretch_savings_until(45.0) == pytest.approx(
-            20.0 * (1.0 - 1.0 / 1.004) + 25.0 * (1.0 - 1.0 / 1.004)
-        )
-        assert fade._stretch_savings_until(10.0) == pytest.approx(10.0 * (1.0 - 1.0 / 1.004))
 
     def test_pre_plus_cf_equals_rendered_tail(self) -> None:
         """PRE + CF equals the rendered tail duration (buffer minus stretch savings)."""
         fade = self._stretched_fade()
         assert fade.tempo_steps, "test requires the stretch to be active"
-        total_savings = fade._stretch_savings_until(fade.effective_end)
+        total_savings = _savings_until(fade, fade.effective_end)
         assert total_savings > 0.0
         timing = fade.timing_info
         assert timing.pre_crossfade_duration + timing.crossfade_duration == pytest.approx(
@@ -957,44 +1157,29 @@ class TestStretchSavings:
             fade_out_analysis=_analysis(bpm=120.0, duration=duration),
             fade_in_analysis=_analysis(bpm=115.4, duration=duration),
         )
-        fade._build(_seconds(45), _seconds(45), PCM)
+        fade.build(_seconds(45), _seconds(45), PCM)
         assert fade.tempo_steps, "test requires the stretch to be active"
-        total_savings = fade._stretch_savings_until(fade.effective_end)
+        total_savings = _savings_until(fade, fade.effective_end)
         assert total_savings < 0.0
         timing = fade.timing_info
         assert timing.pre_crossfade_duration + timing.crossfade_duration == pytest.approx(
             fade.effective_end - total_savings, abs=0.05
         )
 
-    def test_sweep_schedule_ends_at_rendered_end(self) -> None:
-        """Fade-out sweep schedule ends exactly at the rendered (output-time) tail end."""
-        fade = self._stretched_fade()
-        sweep = self._fadeout_sweep(fade)
-        rendered_end = fade.effective_end - fade._stretch_savings_until(fade.effective_end)
-        assert sweep.start_time + sweep.duration == pytest.approx(rendered_end, abs=0.05)
+    def test_bass_kill_completes_at_the_anchor(self) -> None:
+        """
+        The outgoing low-shelf kill reaches full depth at or before the audible end.
 
-    def test_sweep_start_is_remapped_to_output_time(self) -> None:
-        """The sweep start itself shifts left by the savings at its input-time position."""
-        # The standard fixture cannot pin the start remap: its EQ window begins
-        # before the stretch window, so the shift there is zero. A short (6-bar)
-        # crossfade — high BPM plus late fade-in downbeats — pushes the EQ start
-        # inside the stretch window where the remap actually binds.
-        fade = SmartCrossFade(
-            logger=LOGGER,
-            fade_out_analysis=_analysis(bpm=230.0, duration=240.0),
-            fade_in_analysis=_analysis(bpm=239.2, beats_start=38.0, duration=240.0),
-        )
-        fade._build(_seconds(45), _seconds(45), PCM)
-        assert fade.tempo_steps, "test requires the stretch to be active"
-        sweep = self._fadeout_sweep(fade)
-        timing = fade.timing_info
-        input_duration = min(max(timing.crossfade_duration * 2.5, 8.0), fade.effective_end)
-        input_start = max(0.0, fade.effective_end - input_duration)
-        start_shift = fade._stretch_savings_until(input_start)
-        assert start_shift > 0.0, "fixture must place the EQ start inside the stretch window"
-        assert sweep.start_time == pytest.approx(input_start - start_shift, abs=1e-9)
-        rendered_end = fade.effective_end - fade._stretch_savings_until(fade.effective_end)
-        assert sweep.start_time + sweep.duration == pytest.approx(rendered_end, abs=0.05)
+        A-side shelves render BEFORE the rubberband stretch, so their schedules
+        live in musical input time — no rendered-time remap needed (unlike the
+        old post-stretch frequency sweeps).
+        """
+        fade = self._stretched_fade()
+        assert fade.plan is not None
+        low_out = fade.plan.eq_plan.low_out
+        assert low_out is not None
+        assert low_out.steps[-1][1] == pytest.approx(-26.0)
+        assert low_out.steps[-1][0] <= fade.effective_end + 0.05
 
     def test_trim_and_stretch_combined(self) -> None:
         """A trimmed silent tail and an active stretch compose: both anchor on the rendered end."""
@@ -1008,17 +1193,15 @@ class TestStretchSavings:
             ),
             fade_in_analysis=_analysis(bpm=124.8, duration=duration),
         )
-        fade._build(_seconds(45), _seconds(45), PCM)
+        fade.build(_seconds(45), _seconds(45), PCM)
         # tail trim must come first so every later schedule sees the trimmed stream
         assert isinstance(fade.filters[0], FadeOutTrimFilter)
         assert fade.tempo_steps, "test requires the stretch to be active"
-        rendered_end = fade.effective_end - fade._stretch_savings_until(fade.effective_end)
+        rendered_end = fade.effective_end - _savings_until(fade, fade.effective_end)
         timing = fade.timing_info
         assert timing.pre_crossfade_duration + timing.crossfade_duration == pytest.approx(
             rendered_end, abs=0.05
         )
-        sweep = self._fadeout_sweep(fade)
-        assert sweep.start_time + sweep.duration == pytest.approx(rendered_end, abs=0.05)
 
     def test_unstretched_fade_has_zero_savings(self) -> None:
         """Without a stretch, savings are zero and PRE + CF equals effective_end exactly."""
@@ -1027,9 +1210,9 @@ class TestStretchSavings:
             fade_out_analysis=_analysis(bpm=120.0, duration=240.0),
             fade_in_analysis=_analysis(bpm=120.0, duration=240.0),
         )
-        fade._build(_seconds(45), _seconds(45), PCM)
+        fade.build(_seconds(45), _seconds(45), PCM)
         assert fade.tempo_steps == []
-        assert fade._stretch_savings_until(fade.effective_end) == 0.0
+        assert _savings_until(fade, fade.effective_end) == 0.0
         timing = fade.timing_info
         assert timing.pre_crossfade_duration + timing.crossfade_duration == pytest.approx(
             fade.effective_end, abs=0.05

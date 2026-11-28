@@ -9,12 +9,11 @@ ARG PYTHON_VERSION=3.14
 # This image forms the base for the final image and is not meant to be used directly
 # NOTE that the dev add-on is also based on this base image
 
-FROM python:${PYTHON_VERSION}-slim-bookworm AS ffmpeg-builder
+FROM python:${PYTHON_VERSION}-slim-trixie AS ffmpeg-builder
 
 # Enable non-free and contrib repositories for FDK-AAC and other codecs
-RUN echo "deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware" > /etc/apt/sources.list && \
-    echo "deb http://deb.debian.org/debian-security bookworm-security main contrib non-free non-free-firmware" >> /etc/apt/sources.list && \
-    echo "deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free-firmware" >> /etc/apt/sources.list
+# (trixie uses the deb822 sources format)
+RUN sed -i 's/^Components: .*/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources
 
 # Install build dependencies for FFmpeg
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -23,7 +22,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     yasm \
     nasm \
     git \
-    wget \
     ca-certificates \
     # Audio codec libraries
     libfdk-aac-dev \
@@ -53,12 +51,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Build FFmpeg 7.1.2 from source with comprehensive audio codec support
-ARG FFMPEG_VERSION=7.1.2
+# Build FFmpeg from source with comprehensive audio codec support
+# Tags are mutable, so the fetched tag is verified against the pinned SHA. Renovate bumps
+# both together.
+# renovate: datasource=github-tags depName=FFmpeg/FFmpeg
+ARG FFMPEG_VERSION=9.0.1
+ARG FFMPEG_SHA=bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa
 RUN set -x \
-    && wget -q "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -O /tmp/ffmpeg.tar.xz \
-    && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp \
-    && cd /tmp/ffmpeg-${FFMPEG_VERSION} \
+    && git init /tmp/ffmpeg \
+    && cd /tmp/ffmpeg \
+    && git remote add origin https://github.com/FFmpeg/FFmpeg.git \
+    && git fetch --depth 1 origin refs/tags/n${FFMPEG_VERSION} \
+    && git checkout FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${FFMPEG_SHA}" \
+    # without git metadata FFmpeg reports its release version (checked at startup)
+    # instead of the commit hash, as the shallow fetch carries no tags
+    && rm -rf .git \
     && ./configure \
         --prefix=/usr/local \
         --enable-gpl \
@@ -102,19 +110,18 @@ RUN set -x \
     && make -j$(nproc) \
     && make install \
     && strip /usr/local/bin/ffmpeg /usr/local/bin/ffprobe \
-    && rm -rf /tmp/ffmpeg*
+    && rm -rf /tmp/ffmpeg
 
 ##################################################################################################
 
 # PyAV wheel builder - builds PyAV against the custom FFmpeg
-FROM python:${PYTHON_VERSION}-slim-bookworm AS pyav-builder
+FROM python:${PYTHON_VERSION}-slim-trixie AS pyav-builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc g++ python3-dev pkg-config && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ffmpeg-builder /usr/local/lib/libav*.so* /usr/local/lib/
 COPY --from=ffmpeg-builder /usr/local/lib/libsw*.so* /usr/local/lib/
-COPY --from=ffmpeg-builder /usr/local/lib/libpostproc.so* /usr/local/lib/
 COPY --from=ffmpeg-builder /usr/local/include/ /usr/local/include/
 COPY --from=ffmpeg-builder /usr/local/lib/pkgconfig/ /usr/local/lib/pkgconfig/
 
@@ -129,12 +136,62 @@ RUN PYAV_VERSION=$(python -c "import json; reqs=json.load(open('/tmp/sendspin_ma
 
 ##################################################################################################
 
-FROM python:${PYTHON_VERSION}-slim-bookworm
+# Build shairport-sync (airplay receiver provider) from source on top of the FFmpeg build,
+# so its ALAC decoder links against the FFmpeg libraries this image ships: classic AirPlay
+# with stdout/pipe outputs and a metadata pipe. It needs no mDNS daemon: it hands its
+# service to the provider over the metadata pipe, and the provider publishes it.
+FROM ffmpeg-builder AS shairport-builder
+
+# the FFmpeg build already provides the compiler, git, pkg-config and OpenSSL
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    autoconf \
+    automake \
+    libtool \
+    libconfig-dev \
+    libpopt-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Tags are mutable, so the fetched tag is verified against the pinned SHA. Renovate bumps
+# both together.
+# renovate: datasource=github-tags depName=mikebrady/shairport-sync
+ARG SHAIRPORT_VERSION=5.6.3
+ARG SHAIRPORT_SHA=7ce90d89529dd760488f20592a7cbff626672f6c
+RUN set -x \
+    && git init /tmp/shairport-sync \
+    && cd /tmp/shairport-sync \
+    && git remote add origin https://github.com/mikebrady/shairport-sync.git \
+    && git fetch --depth 1 origin refs/tags/${SHAIRPORT_VERSION} \
+    && git checkout FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${SHAIRPORT_SHA}" \
+    # without git metadata the binary reports its release version (checked by the
+    # provider) instead of the commit hash, as the shallow fetch carries no tags
+    && rm -rf .git \
+    && autoreconf -fi \
+    && ./configure \
+        --with-pipe \
+        --with-metadata \
+        --with-metadata-pipe \
+        --with-ffmpeg \
+        --without-avahi \
+        --without-dns-sd \
+        --with-ssl=openssl \
+        --with-stdout \
+        --sysconfdir=/etc \
+    && make -j$(nproc) \
+    && strip shairport-sync \
+    && cp shairport-sync /usr/local/bin/shairport-sync \
+    && rm -rf /tmp/shairport-sync
+
+##################################################################################################
+
+FROM python:${PYTHON_VERSION}-slim-trixie
+
+# Ensure UTF-8 encoding across system
+ENV LANG=C.UTF-8
 
 # Enable non-free and contrib repositories for codec libraries
-RUN echo "deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware" > /etc/apt/sources.list && \
-    echo "deb http://deb.debian.org/debian-security bookworm-security main contrib non-free non-free-firmware" >> /etc/apt/sources.list && \
-    echo "deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free-firmware" >> /etc/apt/sources.list
+# (trixie uses the deb822 sources format)
+RUN sed -i 's/^Components: .*/Components: main contrib non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources
 
 # Install runtime dependencies
 RUN set -x \
@@ -144,9 +201,8 @@ RUN set -x \
         libjemalloc2 \
         tzdata \
         wget \
-        # cifs utils and libnfs are needed for smb and nfs support (file provider)
+        # cifs-utils and nfs-common are needed to mount smb and nfs network shares
         cifs-utils \
-        libnfs13 \
         nfs-common \
         # airplay libraries
         openssl \
@@ -155,13 +211,9 @@ RUN set -x \
         libcurl4 \
         libsodium23 \
         libconfuse2 \
-        libunistring2 \
-        libxml2 \
         libevent-dev \
         libjson-c5 \
-        libplist3 \
         libgcrypt20 \
-        libavfilter8 \
         # libsndfile needed for librosa audio file support (smartfades)
         libsndfile1 \
         # libchromaprint needed for AcoustID fingerprinting (acoustid_lookup)
@@ -193,18 +245,16 @@ RUN set -x \
         liblzma5 \
         # Snapcast dependencies
         libasound2 \
-        # PortAudio for local audio output (sounddevice)
-        libportaudio2 \
-        # Allows pipewire devices to be detected when running in docker container. (local audio)
-        pipewire-alsa \
-        # Allows pulse audio devices to be detected using pactl. (local audio)
+        # pactl, used by helpers/pulse_capture.py to suspend/resume sinks
         pulseaudio-utils \
+        # PulseAudio daemon for MA's private audio-capture server (spotify connect soloist)
+        pulseaudio \
         libvorbisidec1 \
-        libflac12 \
+        libflac14 \
         libavahi-client3 \
         libavahi-common3 \
         # AirPlay receiver dependencies (shairport-sync)
-        libconfig9 \
+        libconfig11 \
         libpopt0 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
@@ -217,32 +267,53 @@ RUN set -x \
         /usr/bin/pasuspender \
         /usr/bin/pacmd
 
-# Install Snapcast 0.34.0 from GitHub releases (requires at least 0.27)
-ARG SNAPCAST_VERSION=0.34.0
+# Install Snapcast from GitHub releases (requires at least 0.27)
+# The pinned SHA256s per arch are verified before install. Renovate bumps them together with
+# the version.
+# renovate: datasource=github-releases depName=snapcast/snapcast
+ARG SNAPCAST_VERSION=0.35.0
 ARG TARGETARCH
 RUN set -x \
     && if [ "$TARGETARCH" = "arm64" ]; then \
         SNAPCAST_ARCH="arm64"; \
+        # renovate: datasource=github-release-attachments depName=snapcast/snapcast digestVersion=v0.35.0
+        SNAPSERVER_SHA256="be0c94ea3551c4ba4f4e5f810b18f6c85d9794ab32e4fc6c5e6886e096490914"; \
+        # renovate: datasource=github-release-attachments depName=snapcast/snapcast digestVersion=v0.35.0
+        SNAPCLIENT_SHA256="eced4134eeab132fc16af23ce19eb2f81abe23dd0f3c610150fb3bd1d344efae"; \
     else \
         SNAPCAST_ARCH="amd64"; \
+        # renovate: datasource=github-release-attachments depName=snapcast/snapcast digestVersion=v0.35.0
+        SNAPSERVER_SHA256="6a82325cf9eae68b75fb062491639cb31ec58288fe8930f53e86689e22a095da"; \
+        # renovate: datasource=github-release-attachments depName=snapcast/snapcast digestVersion=v0.35.0
+        SNAPCLIENT_SHA256="3c699b5800904534c10f4a68d0a8736035d8c4b8d8a93ab05a14d4dcae0f04a5"; \
     fi \
-    && wget -q "https://github.com/badaix/snapcast/releases/download/v${SNAPCAST_VERSION}/snapserver_${SNAPCAST_VERSION}-1_${SNAPCAST_ARCH}_bookworm.deb" -O /tmp/snapserver.deb \
-    && wget -q "https://github.com/badaix/snapcast/releases/download/v${SNAPCAST_VERSION}/snapclient_${SNAPCAST_VERSION}-1_${SNAPCAST_ARCH}_bookworm.deb" -O /tmp/snapclient.deb \
-    && dpkg -i /tmp/snapserver.deb /tmp/snapclient.deb \
+    && wget -q "https://github.com/snapcast/snapcast/releases/download/v${SNAPCAST_VERSION}/snapserver_${SNAPCAST_VERSION}-1_${SNAPCAST_ARCH}_trixie.deb" -O /tmp/snapserver.deb \
+    && wget -q "https://github.com/snapcast/snapcast/releases/download/v${SNAPCAST_VERSION}/snapclient_${SNAPCAST_VERSION}-1_${SNAPCAST_ARCH}_trixie.deb" -O /tmp/snapclient.deb \
+    && echo "${SNAPSERVER_SHA256}  /tmp/snapserver.deb" | sha256sum -c - \
+    && echo "${SNAPCLIENT_SHA256}  /tmp/snapclient.deb" | sha256sum -c - \
+    # install via apt so any missing dependencies of the debs are resolved as well
+    && apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/snapserver.deb /tmp/snapclient.deb \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* \
     && rm /tmp/snapserver.deb /tmp/snapclient.deb
 
 # Install go-librespot (used by the Spotify Connect provider) from GitHub releases.
 # The release binaries statically link libvorbis/libogg/libFLAC, so the only dynamic
 # dependency is libasound2 (already installed above for Snapcast).
-# The pinned SHA256 per arch is verified before extraction; bump both when changing the version.
-ARG GO_LIBRESPOT_VERSION=0.7.4
+# The pinned SHA256 per arch is verified before extraction. Renovate bumps them together with
+# the version.
+# renovate: datasource=github-releases depName=devgianlu/go-librespot
+ARG GO_LIBRESPOT_VERSION=0.10.7
 RUN set -x \
     && if [ "$TARGETARCH" = "arm64" ]; then \
         GO_LIBRESPOT_ARCH="arm64"; \
-        GO_LIBRESPOT_SHA256="62b6c7ebee6abb1f59fa3cf20a9374dd5e8c5c1ca5dab329dd312f66b59faa8d"; \
+        # renovate: datasource=github-release-attachments depName=devgianlu/go-librespot digestVersion=v0.10.7
+        GO_LIBRESPOT_SHA256="1959a87033c5d8ff012e6f8acd1ca1994234104455d9796b688c8d2193e7f28b"; \
     else \
         GO_LIBRESPOT_ARCH="x86_64"; \
-        GO_LIBRESPOT_SHA256="ee521eed02100ee4aa9919a147304aed5afc908c5a0c99f515c3da0aed89acf7"; \
+        # renovate: datasource=github-release-attachments depName=devgianlu/go-librespot digestVersion=v0.10.7
+        GO_LIBRESPOT_SHA256="0712061edc269e935492c109c215c83d2998a240775789cb77d2a803f05fd816"; \
     fi \
     && wget -q "https://github.com/devgianlu/go-librespot/releases/download/v${GO_LIBRESPOT_VERSION}/go-librespot_linux_${GO_LIBRESPOT_ARCH}.tar.gz" -O /tmp/go-librespot.tar.gz \
     && echo "${GO_LIBRESPOT_SHA256}  /tmp/go-librespot.tar.gz" | sha256sum -c - \
@@ -255,13 +326,21 @@ COPY --from=ffmpeg-builder /usr/local/bin/ffmpeg /usr/local/bin/
 COPY --from=ffmpeg-builder /usr/local/bin/ffprobe /usr/local/bin/
 COPY --from=ffmpeg-builder /usr/local/lib/libav*.so* /usr/local/lib/
 COPY --from=ffmpeg-builder /usr/local/lib/libsw*.so* /usr/local/lib/
-COPY --from=ffmpeg-builder /usr/local/lib/libpostproc.so* /usr/local/lib/
+
+# Copy shairport-sync binary from builder stage (found by the airplay receiver
+# provider via its system PATH lookup)
+COPY --from=shairport-builder /usr/local/bin/shairport-sync /usr/local/bin/
 
 # Copy pre-built PyAV wheel for use by downstream images
 COPY --from=pyav-builder /wheels/ /usr/local/share/pyav-wheels/
 
-# Update shared library cache and verify FFmpeg
-RUN ldconfig && ffmpeg -version && ffprobe -version
+# Verify FFmpeg, shairport-sync and the custom PyAV wheel with all codec runtime libraries
+# available.
+RUN ldconfig && ffmpeg -version && ffprobe -version && shairport-sync --version \
+    && python -m pip install --no-cache-dir --no-index --no-deps \
+        --target /tmp/pyav-check /usr/local/share/pyav-wheels/av*.whl \
+    && PYTHONPATH=/tmp/pyav-check python -c "import av; print(av.library_versions)" \
+    && rm -rf /tmp/pyav-check
 
 # Copy widevine client files to container
 RUN mkdir -p /usr/local/bin/widevine_cdm

@@ -9,6 +9,10 @@ from music_assistant.models.player import PlayerSource
 IDLE_POLL_INTERVAL = 30
 PLAYBACK_POLL_INTERVAL = 10
 
+# how many polls a playing player may report 'connecting' before it counts as stopped.
+# spans the grace period the streams controller gives a player to empty its buffer.
+MAX_CONNECTING_POLLS = 2
+
 PLAYER_FEATURES_BASE = {
     PlayerFeature.PLAY_MEDIA,
     PlayerFeature.SET_MEMBERS,
@@ -28,14 +32,6 @@ PLAYBACK_STATE_MAP = {
     "connecting": PlaybackState.IDLE,
 }
 
-PLAYBACK_STATE_POLL_MAP = {
-    "play": PlaybackState.PLAYING,
-    "stream": PlaybackState.PLAYING,
-    "stop": PlaybackState.IDLE,
-    "pause": PlaybackState.PAUSED,
-    "connecting": "CONNECTING",
-}
-
 SOURCE_TIDAL = "Tidal"
 SOURCE_AIRPLAY = "AirPlay"
 SOURCE_SPOTIFY = "Spotify"
@@ -44,6 +40,10 @@ SOURCE_TUNEIN = "TuneIn"
 SOURCE_HTTP = "http"
 SOURCE_BLUETOOTH = "Bluetooth"
 SOURCE_TV = "HDMI ARC"
+
+# play urls of the inputs of a player: a capture from its own audio hardware, where
+# Bluetooth and services such as Spotify are captured as "Capture:bluez:" or "Capture:spotify:"
+INPUT_URL_PREFIXES = ("Capture:hw:", "Capture:plughw:")
 
 PLAYER_SOURCE_MAP = {
     SOURCE_HTTP: PlayerSource(
@@ -66,6 +66,7 @@ PLAYER_SOURCE_MAP = {
         id=SOURCE_TV,
         name="HDMI ARC",
         passive=True,
+        is_input=True,
         can_play_pause=False,
         can_next_previous=False,
         can_seek=False,

@@ -1,3536 +1,152 @@
-"""Tests for protocol player linking and universal player creation."""
+"""Tests for which player a protocol belongs to, and what a player of several protocols is."""
 
-import logging
-from collections.abc import Awaitable
-from typing import Any, cast
+from __future__ import annotations
+
+import re
+import secrets
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import IdentifierType, PlaybackState, PlayerFeature, PlayerType
-from music_assistant_models.player import OutputProtocol, PlayerMedia
+from music_assistant_models.enums import EventType, IdentifierType, PlayerType, ProtocolRole
 
 from music_assistant.constants import (
-    ATTR_ENABLED,
+    CONF_CACHED_ARP_MAC,
+    CONF_CREATED_AT,
+    CONF_HIDE_IN_UI,
+    CONF_PLAYER_PROTOCOLS,
     CONF_PLAYERS,
-    CONF_PREFERRED_OUTPUT_PROTOCOL,
+    CONF_UNDERLYING_PLAYER_ID,
 )
-from music_assistant.controllers.config import ConfigController
 from music_assistant.controllers.players import PlayerController
+from music_assistant.controllers.players.matching import DeviceIdentity, identifiers_match
 from music_assistant.helpers.util import enrich_device_mac_address
-from music_assistant.models.player import DeviceInfo, Player
-from music_assistant.models.player_provider import PlayerProvider
-from music_assistant.providers.universal_player.player import UniversalPlayer
-from music_assistant.providers.universal_player.provider import UniversalPlayerProvider
+from tests.common import MockProtocol, MockProvider, attach_mock, mock_player_mass
+from tests.scenarios.harness import Role, Scenario
+
+KITCHEN = {
+    IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0",
+    IdentifierType.IP_ADDRESS: "192.168.1.20",
+}
+# what a protocol of the same device reports while its hardware address is not known yet
+KITCHEN_ADDRESS = {IdentifierType.IP_ADDRESS: "192.168.1.20"}
+DEN = {IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:B0", IdentifierType.IP_ADDRESS: "192.168.1.30"}
+STUDY = {IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:C0", IdentifierType.IP_ADDRESS: "192.168.1.40"}
+PLAYER_EVENTS = (EventType.PLAYER_ADDED, EventType.PLAYER_REMOVED)
 
 
-def create_mock_config(name: str) -> MagicMock:
-    """Create a mock player config with the given name."""
-    config = MagicMock()
-    config.name = None  # No custom name, use default
-    config.default_name = name
-    return config
-
-
-def create_mock_universal_provider(mock_mass: MagicMock) -> UniversalPlayerProvider:
-    """Create a mock UniversalPlayerProvider for testing."""
-    # Create a mock manifest
-    manifest = MagicMock()
-    manifest.domain = "universal_player"
-    manifest.name = "Universal Player"
-
-    # Create provider with the mock manifest
-    provider = UniversalPlayerProvider.__new__(UniversalPlayerProvider)
-    provider.mass = mock_mass
-    provider.manifest = manifest
-    provider.logger = logging.getLogger("test.universal_player")
-    # Add config mock for instance_id property
-    config = MagicMock()
-    config.instance_id = "universal_player"
-    config.name = None
-    provider.config = config
-    # Initialize the locks dict that would normally be set in handle_async_init
-    provider._universal_player_locks = {}
-    return provider
-
-
-class MockProvider:
-    """Mock player provider for testing."""
-
-    def __init__(
-        self, domain: str, instance_id: str = "test_instance", mass: MagicMock | None = None
-    ) -> None:
-        """Initialize the mock provider."""
-        self.domain = domain
-        self.instance_id = instance_id
-        self.name = f"Mock {domain.title()}"
-        self.manifest = MagicMock()
-        self.manifest.name = f"Mock {domain} Provider"
-        self.mass = mass or MagicMock()
-        self.logger = logging.getLogger(f"test.{domain}")
-
-
-class MockPlayer(Player):
-    """Mock player for testing."""
-
-    def __init__(
-        self,
-        provider: MockProvider,
-        player_id: str,
-        name: str,
-        player_type: PlayerType = PlayerType.PLAYER,
-        identifiers: dict[IdentifierType, str] | None = None,
-    ) -> None:
-        """Initialize the mock player."""
-        # Set up the mock config before calling super().__init__
-        # because the parent __init__ accesses config
-        provider.mass.config.get_base_player_config.return_value = create_mock_config(name)
-
-        super().__init__(provider, player_id)  # type: ignore[arg-type]
-        self._attr_name = name
-        # Set type as instance attribute (overrides class attribute)
-        self._attr_type = player_type
-        self._attr_available = True
-        self._attr_powered = True
-        self._attr_supported_features = {PlayerFeature.VOLUME_SET}
-        self._attr_can_group_with = set()
-
-        # Set up device info with identifiers
-        self._attr_device_info = DeviceInfo(
-            model="Test Model",
-            manufacturer="Test Manufacturer",
-        )
-        if identifiers:
-            for conn_type, value in identifiers.items():
-                self._attr_device_info.add_identifier(conn_type, value)
-
-        # Clear cached properties after modifying attributes
-        self._cache.clear()
-
-        # Update state to reflect the modified attributes
-        self.update_state(signal_event=False)
-
-    async def stop(self) -> None:
-        """Stop playback - required abstract method."""
-
-    async def set_members(
-        self,
-        player_ids_to_add: list[str] | None = None,
-        player_ids_to_remove: list[str] | None = None,
-    ) -> None:
-        """Mock implementation of set_members."""
-        current_members = set(getattr(self, "_attr_group_members", []))
-
-        if player_ids_to_add:
-            current_members.update(player_ids_to_add)
-
-        if player_ids_to_remove:
-            current_members.difference_update(player_ids_to_remove)
-
-        # Always include self as first member if there are members
-        if current_members:
-            self._attr_group_members = [self.player_id] + [
-                pid for pid in current_members if pid != self.player_id
-            ]
-        else:
-            self._attr_group_members = []
-
-        # Clear cache to reflect changes
-        self._cache.clear()
-
-
-@pytest.fixture
-def mock_mass() -> MagicMock:
-    """Create a mock MusicAssistant instance."""
-    mass = MagicMock()
-    mass.closing = False
-    mass.config = MagicMock()
-    mass.config.get = MagicMock(return_value=[])
-
-    def _get_raw_player_config_value(
-        _player_id: str, key: str, default: str | int | None = None
-    ) -> str | int | None:
-        """Return appropriate defaults for player config values."""
-        if key == "min_volume":
-            return 0
-        if key == "max_volume":
-            return 100
-        return default if default is not None else "auto"
-
-    mass.config.get_raw_player_config_value = MagicMock(side_effect=_get_raw_player_config_value)
-    # Return "GLOBAL" for log level config (standard default)
+def _server() -> tuple[PlayerController, MagicMock]:
+    """Return a players controller on a mocked server, and that server."""
+    mass = mock_player_mass()
     mass.config.get_raw_core_config_value = MagicMock(return_value="GLOBAL")
-    mass.config.set = MagicMock()
-    mass.signal_event = MagicMock()
-    mass.get_providers = MagicMock(return_value=[])
-    return mass
+    controller = PlayerController(mass)
+    mass.players = controller
+    return controller, mass
 
 
-class TestIdentifiersMatch:
-    """Tests for identifier matching logic."""
+def _edge(scenario: Scenario, protocol_id: str) -> str | None:
+    """Return the id of the player a protocol is stored as belonging to."""
+    record = scenario.mass.config.get_protocol_record(protocol_id)
+    return record.get("player_id") if record else None
 
-    def test_mac_address_match(self, mock_mass: MagicMock) -> None:
-        """Test that MAC addresses match correctly."""
-        controller = PlayerController(mock_mass)
 
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.MAC_ADDRESS: "aa:bb:cc:dd:ee:ff"},  # lowercase
-        )
+# What a protocol reports about its device for matching
 
-        assert controller._identifiers_match(player_a, player_b) is True
 
-    def test_mac_address_no_match(self, mock_mass: MagicMock) -> None:
-        """Test that different MAC addresses don't match."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.MAC_ADDRESS: "11:22:33:44:55:66"},
-        )
-
-        assert controller._identifiers_match(player_a, player_b) is False
-
-    def test_mac_address_locally_administered_bit_match(self, mock_mass: MagicMock) -> None:
-        """
-        Test that MAC addresses differing only in locally-administered bit match.
-
-        Some protocols (like AirPlay) report a MAC with the locally-administered
-        bit set (bit 1 of first octet), while other protocols report the real
-        hardware MAC. These should match as the same device.
-
-        Example: 54:78:C9:E6:0D:A0 (hardware) vs 56:78:C9:E6:0D:A0 (AirPlay)
-        """
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        # Real hardware MAC (first byte 0x54 = 01010100, bit 1 = 0)
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "WiiM Pro (DLNA)",
-            identifiers={IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0"},
-        )
-        # AirPlay MAC with locally-administered bit set (first byte 0x56 = 01010110, bit 1 = 1)
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "WiiM Pro (AirPlay)",
-            identifiers={IdentifierType.MAC_ADDRESS: "56:78:C9:E6:0D:A0"},
-        )
-
-        # These should match because they differ only in the locally-administered bit
-        assert controller._identifiers_match(player_a, player_b) is True
-
-    def test_mac_address_locally_administered_bit_different_devices_no_match(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Test that different devices with locally-administered MACs don't match.
-
-        Only the locally-administered bit should be ignored, not other differences.
-        """
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Device A",
-            identifiers={IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0"},
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Device B",
-            identifiers={IdentifierType.MAC_ADDRESS: "56:78:C9:E6:0D:A1"},  # Different last byte
-        )
-
-        # These should NOT match - they differ in more than just the locally-administered bit
-        assert controller._identifiers_match(player_a, player_b) is False
-
-    def test_ip_address_fallback_with_no_mac(self, mock_mass: MagicMock) -> None:
-        """Test that same IP matches when no MAC is available (ARP couldn't help)."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.IP_ADDRESS: "192.168.1.100"},
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.IP_ADDRESS: "192.168.1.100"},
-        )
-
-        # Same IP with no MAC at all = match (likely same device, ARP unavailable)
-        assert controller._identifiers_match(player_a, player_b) is True
-
-    def test_sonos_uuid_dlna_suffix_match(self, mock_mass: MagicMock) -> None:
-        """Test Sonos UUID matching with DLNA _MR suffix."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        # Sonos native player
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Sonos Player",
-            identifiers={IdentifierType.UUID: "RINCON_000E58123456"},
-        )
-        # DLNA player with _MR suffix
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "DLNA Player",
-            identifiers={IdentifierType.UUID: "RINCON_000E58123456_MR"},
-        )
-
-        assert controller._identifiers_match(player_a, player_b) is True
-
-    def test_no_identifiers_no_match(self, mock_mass: MagicMock) -> None:
-        """Test that players without identifiers don't match."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(provider, "player_a", "Player A")
-        player_b = MockPlayer(provider, "player_b", "Player B")
-
-        assert controller._identifiers_match(player_a, player_b) is False
-
-    def test_cast_uuid_match(self, mock_mass: MagicMock) -> None:
-        """
-        Test that CAST_UUID identifiers match for cross-protocol linking.
-
-        When a Chromecast device has no valid MAC (non-Google devices like SEI Robotics),
-        the CAST_UUID identifier allows matching the Chromecast player with its
-        Sendspin bridge player.
-        """
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        # Chromecast player with UUID and CAST_UUID but no MAC
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Android TV (Cast)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.UUID: "88ef6168-67d7-3d08-fae8-b1b1709c1ed7",
-                IdentifierType.CAST_UUID: "88ef6168-67d7-3d08-fae8-b1b1709c1ed7",
-                IdentifierType.IP_ADDRESS: "192.168.1.228",
+@pytest.mark.parametrize(
+    ("domain", "role", "identifiers", "native"),
+    [
+        pytest.param(
+            "sonos",
+            ProtocolRole.NATIVE,
+            {
+                IdentifierType.MAC_ADDRESS: "00:0E:58:12:34:56",
+                IdentifierType.UUID: "RINCON_000E58123456",
             },
-        )
-        # Sendspin bridge player with only MAC and CAST_UUID (no UUID, no IP)
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Android TV (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "D4:CF:F9:D9:DA:FD",
-                IdentifierType.CAST_UUID: "88ef6168-67d7-3d08-fae8-b1b1709c1ed7",
-            },
-        )
-
-        # Should match via CAST_UUID even though they share no MAC, UUID, or IP
-        assert controller._identifiers_match(player_a, player_b) is True
-
-    def test_cast_uuid_no_match(self, mock_mass: MagicMock) -> None:
-        """Test that different CAST_UUIDs don't match."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Device A",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.CAST_UUID: "88ef6168-67d7-3d08-fae8-b1b1709c1ed7"},
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Device B",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.CAST_UUID: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"},
-        )
-
-        assert controller._identifiers_match(player_a, player_b) is False
-
-    def test_airplay_id_match(self, mock_mass: MagicMock) -> None:
-        """
-        Test that AIRPLAY_ID identifiers match for cross-protocol linking.
-
-        When an AirPlay device's MAC has locally-administered bit differences,
-        AIRPLAY_ID provides a reliable secondary match path between the AirPlay
-        player and its Sendspin bridge player.
-        """
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        # AirPlay player with its player_id as AIRPLAY_ID
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Apple TV (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "54:78:1A:D4:FF:44",
-                IdentifierType.AIRPLAY_ID: "ap54781ad4ff44",
-                IdentifierType.IP_ADDRESS: "192.168.1.50",
-            },
-        )
-        # Sendspin bridge player with MAC and AIRPLAY_ID
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Apple TV (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "54:78:1A:D4:FF:44",
-                IdentifierType.AIRPLAY_ID: "ap54781ad4ff44",
-            },
-        )
-
-        # Should match via both MAC and AIRPLAY_ID
-        assert controller._identifiers_match(player_a, player_b) is True
-
-    def test_airplay_id_no_match(self, mock_mass: MagicMock) -> None:
-        """Test that different AIRPLAY_IDs don't match."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Device A",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.AIRPLAY_ID: "ap54781ad4ff44"},
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Device B",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.AIRPLAY_ID: "apaabbccddeeff"},
-        )
-
-        assert controller._identifiers_match(player_a, player_b) is False
-
-    def test_ip_fallback_with_la_mac(self, mock_mass: MagicMock) -> None:
-        """Test IP fallback matching when one player has a locally-administered MAC."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "AirPlay Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "C0:F5:35:7B:6D:A0",
-                IdentifierType.IP_ADDRESS: "192.168.1.48",
-            },
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "DLNA Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                # Locally-administered MAC from ARP (device uses MAC randomization)
-                IdentifierType.MAC_ADDRESS: "02:4E:52:A1:BC:6B",
-                IdentifierType.IP_ADDRESS: "192.168.1.48",
-            },
-        )
-
-        assert controller._identifiers_match(player_a, player_b) is True
-
-    def test_ip_fallback_with_missing_mac(self, mock_mass: MagicMock) -> None:
-        """Test IP fallback matching when one player has no MAC at all."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "AirPlay Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "C0:F5:35:7B:6D:A0",
-                IdentifierType.IP_ADDRESS: "192.168.1.48",
-            },
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "DLNA Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.IP_ADDRESS: "192.168.1.48",
-            },
-        )
-
-        assert controller._identifiers_match(player_a, player_b) is True
-
-    def test_ip_fallback_protocol_players_with_real_macs(self, mock_mass: MagicMock) -> None:
-        """
-        Test that IP matches protocol players even when both have real MACs.
-
-        Some devices (e.g., Yamaha MusicCast) report different valid globally-unique
-        MACs per protocol (DLNA vs AirPlay differ by 1 in the last octet).
-        IP matching is safe here because two devices on a LAN can't share an IP.
-        """
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Device A",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "C0:F5:35:7B:6D:A0",
-                IdentifierType.IP_ADDRESS: "192.168.1.48",
-            },
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Device B",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                # A8 first octet = 10101000, LA bit (0x02) is clear -> real MAC
-                IdentifierType.MAC_ADDRESS: "A8:BB:CC:DD:EE:FF",
-                IdentifierType.IP_ADDRESS: "192.168.1.48",
-            },
-        )
-
-        # Protocol players with real MACs on same IP -> match (same physical device)
-        assert controller._identifiers_match(player_a, player_b) is True
-
-    def test_ip_no_fallback_native_players_with_real_macs(self, mock_mass: MagicMock) -> None:
-        """Test that IP alone does NOT match two native PLAYER-type players with real MACs."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Device A",
-            player_type=PlayerType.PLAYER,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "C0:F5:35:7B:6D:A0",
-                IdentifierType.IP_ADDRESS: "192.168.1.48",
-            },
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Device B",
-            player_type=PlayerType.PLAYER,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "A8:BB:CC:DD:EE:FF",
-                IdentifierType.IP_ADDRESS: "192.168.1.48",
-            },
-        )
-
-        # Two native players with real MACs that don't match - IP should NOT be used
-        assert controller._identifiers_match(player_a, player_b) is False
-
-    def test_ip_no_fallback_different_ips(self, mock_mass: MagicMock) -> None:
-        """Test that different IPs don't match even with LA MAC."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Device A",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "C0:F5:35:7B:6D:A0",
-                IdentifierType.IP_ADDRESS: "192.168.1.48",
-            },
-        )
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Device B",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "02:4E:52:A1:BC:6B",
-                IdentifierType.IP_ADDRESS: "192.168.1.99",
-            },
-        )
-
-        assert controller._identifiers_match(player_a, player_b) is False
-
-
-class TestProtocolPlayerDetection:
-    """Tests for protocol player type detection."""
-
-    def test_is_protocol_player_true(self, mock_mass: MagicMock) -> None:
-        """Test that PlayerType.PROTOCOL is correctly detected."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("airplay")
-        player = MockPlayer(
-            provider,
-            "ap_123456",
-            "Samsung TV (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-        )
-
-        assert controller._is_protocol_player(player) is True
-
-    def test_is_protocol_player_false(self, mock_mass: MagicMock) -> None:
-        """Test that PlayerType.PLAYER is not detected as protocol."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("airplay")
-        player = MockPlayer(
-            provider,
-            "ap_123456",
-            "HomePod",
-            player_type=PlayerType.PLAYER,  # Apple device with native support
-        )
-
-        assert controller._is_protocol_player(player) is False
-
-
-class TestFindMatchingProtocolPlayers:
-    """Tests for finding matching protocol players."""
-
-    def test_find_matching_by_mac(self, mock_mass: MagicMock) -> None:
-        """Test finding matching protocol players by MAC address."""
-        controller = PlayerController(mock_mass)
-
-        # Set up providers
-        airplay_provider = MockProvider("airplay")
-        chromecast_provider = MockProvider("chromecast")
-
-        # Create matching protocol players (same device, different protocols)
-        airplay_player = MockPlayer(
-            airplay_provider,
-            "ap_aabbccddee",
-            "Samsung TV (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        chromecast_player = MockPlayer(
-            chromecast_provider,
-            "cc_aabbccddee",
-            "Samsung TV (Chromecast)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        # Register players
-        controller._players = {
-            "ap_aabbccddee": airplay_player,
-            "cc_aabbccddee": chromecast_player,
-        }
-
-        # Mark players as initialized so they are returned by all_players()
-        airplay_player.set_initialized()
-        chromecast_player.set_initialized()
-
-        # Find matching players for AirPlay player
-        matches = controller._find_matching_protocol_players(airplay_player)
-
-        assert len(matches) == 2
-        assert airplay_player in matches
-        assert chromecast_player in matches
-
-    def test_same_protocol_not_matched(self, mock_mass: MagicMock) -> None:
-        """Test that multiple players of same protocol on same host are NOT matched together."""
-        controller = PlayerController(mock_mass)
-
-        # Set up provider
-        snapcast_provider = MockProvider("snapcast")
-
-        # Create multiple Snapcast players on same host (same MAC/IP)
-        # This simulates multiple Snapcast clients running on the same server
-        snapcast_player_1 = MockPlayer(
-            snapcast_provider,
-            "snapcast_client_1",
-            "Snapcast Client 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF",
-                IdentifierType.IP_ADDRESS: "192.168.1.100",
-            },
-        )
-        snapcast_player_2 = MockPlayer(
-            snapcast_provider,
-            "snapcast_client_2",
-            "Snapcast Client 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF",
-                IdentifierType.IP_ADDRESS: "192.168.1.100",
-            },
-        )
-
-        # Register players
-        controller._players = {
-            "snapcast_client_1": snapcast_player_1,
-            "snapcast_client_2": snapcast_player_2,
-        }
-
-        # Find matching players for first Snapcast player
-        matches = controller._find_matching_protocol_players(snapcast_player_1)
-
-        # Should only match itself, NOT the other Snapcast player (same protocol domain)
-        assert len(matches) == 1
-        assert snapcast_player_1 in matches
-        assert snapcast_player_2 not in matches
-
-
-class TestGetDeviceKeyFromPlayers:
-    """Tests for device key generation."""
-
-    def test_device_key_from_mac(self, mock_mass: MagicMock) -> None:
-        """
-        Test device key generation from MAC address.
-
-        Note: Device keys are normalized to clear the locally-administered bit
-        (bit 1 of first octet) to ensure consistent keys across protocols.
-        """
-        universal_provider = create_mock_universal_provider(mock_mass)
-
-        provider = MockProvider("airplay")
-        # Use a MAC without locally-administered bit set for cleaner test
-        # 00:BB:CC:DD:EE:FF has first byte 0x00, bit 1 = 0
-        player = MockPlayer(
-            provider,
-            "ap_123456",
-            "Test Player",
-            identifiers={IdentifierType.MAC_ADDRESS: "00:BB:CC:DD:EE:FF"},
-        )
-
-        device_key = universal_provider._get_device_key_from_players([player])
-
-        assert device_key == "00bbccddeeff"
-
-    def test_device_key_normalizes_locally_administered_mac(self, mock_mass: MagicMock) -> None:
-        """
-        Test that device key normalizes locally-administered MACs.
-
-        A device with hardware MAC 54:78:C9:E6:0D:A0 and AirPlay MAC 56:78:C9:E6:0D:A0
-        should generate the same device key, allowing them to be merged into
-        the same universal player.
-        """
-        universal_provider = create_mock_universal_provider(mock_mass)
-
-        provider_dlna = MockProvider("dlna")
-        provider_airplay = MockProvider("airplay")
-
-        # DLNA player with real hardware MAC
-        player_dlna = MockPlayer(
-            provider_dlna,
-            "dlna_123456",
-            "WiiM Pro (DLNA)",
-            identifiers={IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0"},
-        )
-
-        # AirPlay player with locally-administered MAC (bit 1 set)
-        player_airplay = MockPlayer(
-            provider_airplay,
-            "ap_123456",
-            "WiiM Pro (AirPlay)",
-            identifiers={IdentifierType.MAC_ADDRESS: "56:78:C9:E6:0D:A0"},
-        )
-
-        # Both should generate the same device key
-        key_dlna = universal_provider._get_device_key_from_players([player_dlna])
-        key_airplay = universal_provider._get_device_key_from_players([player_airplay])
-
-        # Keys should be identical (both normalized to clear locally-administered bit)
-        assert key_dlna == key_airplay
-        # The normalized MAC should have bit 1 cleared (0x54 not 0x56)
-        assert key_dlna == "5478c9e60da0"
-
-    def test_device_key_from_uuid_fallback(self, mock_mass: MagicMock) -> None:
-        """Test device key generation falls back to UUID when no MAC available."""
-        universal_provider = create_mock_universal_provider(mock_mass)
-
-        provider = MockProvider("dlna")
-        player = MockPlayer(
-            provider,
-            "dlna_123456",
-            "Test Player",
-            identifiers={IdentifierType.UUID: "uuid:12345678-1234-1234-1234-123456789abc"},
-        )
-
-        device_key = universal_provider._get_device_key_from_players([player])
-
-        assert device_key == "uuid12345678123412341234123456789abc"
-
-    def test_device_key_from_ip_falls_back_to_player_id(self, mock_mass: MagicMock) -> None:
-        """Test that device key falls back to player_id for IP-only players (IP not used)."""
-        universal_provider = create_mock_universal_provider(mock_mass)
-
-        provider = MockProvider("airplay")
-        player = MockPlayer(
-            provider,
-            "ap_123456",
-            "Test Player",
-            identifiers={IdentifierType.IP_ADDRESS: "192.168.1.100"},
-        )
-
-        device_key = universal_provider._get_device_key_from_players([player])
-
-        # IP address is not used for device key - falls back to player_id
-        # This allows protocol players without MAC/UUID to still get a UniversalPlayer
-        assert device_key == "ap_123456"
-
-    def test_device_key_from_no_identifiers_falls_back_to_player_id(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Test that device key falls back to player_id when no identifiers at all."""
-        universal_provider = create_mock_universal_provider(mock_mass)
-
-        provider = MockProvider("sendspin")
-        player = MockPlayer(
-            provider,
-            "sendspin-device-abc",
-            "Test Player",
-            # No identifiers at all (like Sendspin protocol players)
-        )
-
-        device_key = universal_provider._get_device_key_from_players([player])
-
-        # Falls back to player_id when no MAC/UUID identifiers
-        assert device_key == "sendspindeviceabc"
-
-
-class TestGetCleanPlayerName:
-    """Tests for player name selection."""
-
-    def test_prefers_chromecast_name(self, mock_mass: MagicMock) -> None:
-        """Test that Chromecast names are preferred over other protocols."""
-        universal_provider = create_mock_universal_provider(mock_mass)
-
-        airplay_provider = MockProvider("airplay")
-        chromecast_provider = MockProvider("chromecast")
-
-        airplay_player = MockPlayer(
-            airplay_provider,
-            "ap_123456",
-            "Samsung TV",
-            player_type=PlayerType.PROTOCOL,
-        )
-        chromecast_player = MockPlayer(
-            chromecast_provider,
-            "cc_123456",
-            "Living Room Speaker",
-            player_type=PlayerType.PROTOCOL,
-        )
-
-        # Chromecast should be preferred (priority 1)
-        clean_name = universal_provider._get_clean_player_name([airplay_player, chromecast_player])
-        assert clean_name == "Living Room Speaker"
-
-    def test_filters_mac_address_names(self, mock_mass: MagicMock) -> None:
-        """Test that MAC address-like names are filtered out."""
-        universal_provider = create_mock_universal_provider(mock_mass)
-
-        squeezelite_provider = MockProvider("squeezelite")
-        airplay_provider = MockProvider("airplay")
-
-        # Squeezelite with MAC address as name
-        sq_player = MockPlayer(
-            squeezelite_provider,
-            "sq_123456",
-            "AA:BB:CC:DD:EE:FF",
-            player_type=PlayerType.PROTOCOL,
-        )
-        # AirPlay with proper name
-        ap_player = MockPlayer(
-            airplay_provider,
-            "ap_123456",
-            "Kitchen Speaker",
-            player_type=PlayerType.PROTOCOL,
-        )
-
-        # Should prefer Kitchen Speaker over MAC address
-        clean_name = universal_provider._get_clean_player_name([sq_player, ap_player])
-        assert clean_name == "Kitchen Speaker"
-
-    def test_filters_player_id_names(self, mock_mass: MagicMock) -> None:
-        """Test that player ID-like names are filtered out."""
-        universal_provider = create_mock_universal_provider(mock_mass)
-
-        sendspin_provider = MockProvider("sendspin")
-        dlna_provider = MockProvider("dlna")
-
-        # SendSpin with player ID as name
-        ss_player = MockPlayer(
-            sendspin_provider,
-            "sendspin_123456",
-            "sendspin_device_abc",
-            player_type=PlayerType.PROTOCOL,
-        )
-        # DLNA with proper name
-        dlna_player = MockPlayer(
-            dlna_provider,
-            "dlna_123456",
-            "Bedroom TV",
-            player_type=PlayerType.PROTOCOL,
-        )
-
-        # Should prefer Bedroom TV over player ID
-        clean_name = universal_provider._get_clean_player_name([ss_player, dlna_player])
-        assert clean_name == "Bedroom TV"
-
-    def test_valid_name_unchanged(self, mock_mass: MagicMock) -> None:
-        """Test that valid names are returned unchanged."""
-        universal_provider = create_mock_universal_provider(mock_mass)
-
-        provider = MockProvider("airplay")
-        player = MockPlayer(
-            provider,
-            "ap_123456",
-            "HomePod Mini",
-            player_type=PlayerType.PLAYER,
-        )
-
-        clean_name = universal_provider._get_clean_player_name([player])
-        assert clean_name == "HomePod Mini"
-
-
-class TestCachedProtocolParentRestore:
-    """Tests for restoring cached protocol parent links."""
-
-    def test_protocol_parent_id_restored_from_config(self, mock_mass: MagicMock) -> None:
-        """Test that cached protocol_parent_id is loaded and used for immediate linking."""
-        controller = PlayerController(mock_mass)
-
-        # Mock config to return cached parent_id when queried
-        def mock_config_get(key: str, default: str | None = None) -> str | None:
-            if "protocol_parent_id" in str(key):
-                return "native_player_id"
-            return default
-
-        mock_mass.config.get.side_effect = mock_config_get
-
-        # Create native player
-        native_provider = MockProvider("sonos", mass=mock_mass)
-        native_player = MockPlayer(
-            native_provider,
-            "native_player_id",
-            "Sonos Speaker",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        # Create protocol player
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        protocol_player = MockPlayer(
-            dlna_provider,
-            "uuid:RINCON_AABBCCDDEEFF_MR",
-            "Sonos DLNA",
-            player_type=PlayerType.PROTOCOL,
-        )
-
-        # Register native player
-        controller._players = {"native_player_id": native_player}
-
-        # Try to link protocol to native - should load cached parent_id
-        controller._try_link_protocol_to_native(protocol_player)
-
-        # Verify protocol_parent_id was set
-        assert protocol_player.protocol_parent_id == "native_player_id"
-
-        # Verify protocol was linked to native player
-        assert any(
-            link.output_protocol_id == protocol_player.player_id
-            for link in native_player.linked_output_protocols
-        )
-
-    def test_missing_cached_parent_schedules_protocol_evaluation(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Test that a missing cached parent does not block delayed protocol evaluation."""
-        controller = PlayerController(mock_mass)
-
-        # Mock config to return cached parent_id (parent not yet registered)
-        def mock_config_get(key: str, default: str | None = None) -> str | None:
-            if "protocol_parent_id" in str(key):
-                return "native_player_id"
-            return default
-
-        mock_mass.config.get.side_effect = mock_config_get
-
-        # Create protocol player
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        protocol_player = MockPlayer(
-            dlna_provider,
-            "uuid:RINCON_AABBCCDDEEFF_MR",
-            "Sonos DLNA",
-            player_type=PlayerType.PROTOCOL,
-        )
-
-        # No native player registered yet
-        controller._players = {}
-
-        with patch.object(controller, "_schedule_protocol_evaluation") as mock_schedule:
-            controller._try_link_protocol_to_native(protocol_player)
-
-        # A cached parent that is not registered yet should be handled by the
-        # delayed evaluation path, not by assigning a dangling in-memory parent.
-        assert protocol_player.protocol_parent_id is None
-        mock_schedule.assert_called_once_with(protocol_player)
-
-    @pytest.mark.asyncio
-    async def test_cached_parent_registers_before_delayed_eval_links_without_universal(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Test cached parent startup grace still links when native registers during delay."""
-        controller = PlayerController(mock_mass)
-
-        def mock_config_get(
-            key: str, default: str | list[str] | None = None
-        ) -> str | list[str] | None:
-            if "protocol_parent_id" in str(key):
-                return "native_player_id"
-            return default
-
-        mock_mass.config.get.side_effect = mock_config_get
-
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        protocol_player = MockPlayer(
-            dlna_provider,
-            "uuid:RINCON_AABBCCDDEEFF_MR",
-            "Sonos DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        protocol_player.set_initialized()
-        controller._players = {protocol_player.player_id: protocol_player}
-
-        controller._try_link_protocol_to_native(protocol_player)
-
-        assert protocol_player.protocol_parent_id is None
-        assert mock_mass.loop.call_later.call_args.args[0] == 45.0
-
-        native_provider = MockProvider("sonos", mass=mock_mass)
-        native_player = MockPlayer(
-            native_provider,
-            "native_player_id",
-            "Sonos Speaker",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        native_player.set_initialized()
-        controller._players[native_player.player_id] = native_player
-
-        controller._try_link_protocols_to_native(native_player)
-
-        assert protocol_player.protocol_parent_id == native_player.player_id
-        assert any(  # type: ignore[unreachable]
-            link.output_protocol_id == protocol_player.player_id
-            for link in native_player.linked_output_protocols
-        )
-
-        with patch.object(controller, "_create_or_update_universal_player") as mock_create_up:
-            await controller._delayed_protocol_evaluation(protocol_player.player_id)
-
-        mock_create_up.assert_not_called()
-
-
-class TestSelectBestOutputProtocol:
-    """Tests for output protocol selection logic."""
-
-    def test_select_native_when_preferred_is_native(self, mock_mass: MagicMock) -> None:
-        """Test that native protocol is selected when user prefers native."""
-
-        # Mock config to return "native" as preferred, but still handle min/max volume
-        def _get_raw_config(
-            _player_id: str, key: str, _default: str | int | None = None
-        ) -> str | int | None:
-            if key == "min_volume":
-                return 0
-            if key == "max_volume":
-                return 100
-            return "native"
-
-        mock_mass.config.get_raw_player_config_value = MagicMock(side_effect=_get_raw_config)
-
-        controller = PlayerController(mock_mass)
-        provider = MockProvider("sonos", mass=mock_mass)
-
-        # Create native player with PLAY_MEDIA support
-        native_player = MockPlayer(
-            provider,
-            "sonos_123",
-            "Kantoor",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        native_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-
-        # Wire up mock_mass.players to controller
-        mock_mass.players = controller
-
-        # Register players
-        controller._players = {"sonos_123": native_player}
-
-        # Select protocol
-        selected_player, output_protocol = controller._select_best_output_protocol(native_player)
-
-        # Should select native player
-        assert selected_player == native_player
-        assert output_protocol is None  # None means native playback
-
-    def test_select_dlna_when_preferred_is_dlna(self, mock_mass: MagicMock) -> None:
-        """Test that DLNA protocol is selected when user prefers DLNA."""
-
-        # Mock config to return the full player ID as preferred, but still handle min/max volume
-        def _get_raw_config(
-            _player_id: str, key: str, _default: str | int | None = None
-        ) -> str | int | None:
-            if key == "min_volume":
-                return 0
-            if key == "max_volume":
-                return 100
-            return "dlna_AABBCCDDEEFF"
-
-        mock_mass.config.get_raw_player_config_value = MagicMock(side_effect=_get_raw_config)
-
-        controller = PlayerController(mock_mass)
-
-        # Create native player with linked protocols
-        sonos_provider = MockProvider("sonos", mass=mock_mass)
-        native_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Kantoor",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        native_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-
-        # Create DLNA protocol player
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        dlna_player = MockPlayer(
-            dlna_provider,
-            "dlna_AABBCCDDEEFF",
-            "Kantoor DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        # Register players
-        controller._players = {
-            "sonos_123": native_player,
-            "dlna_AABBCCDDEEFF": dlna_player,
-        }
-
-        # Link DLNA protocol to native player
-        native_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="dlna_AABBCCDDEEFF",
-                    name="DLNA",
-                    protocol_domain="dlna",
-                    priority=50,
-                )
-            ]
-        )
-
-        # Select protocol
-        selected_player, output_protocol = controller._select_best_output_protocol(native_player)
-
-        # Should select DLNA player, not native
-        assert selected_player == dlna_player
-        assert output_protocol is not None
-        assert output_protocol.output_protocol_id == "dlna_AABBCCDDEEFF"
-
-    def test_select_airplay_when_preferred_is_airplay(self, mock_mass: MagicMock) -> None:
-        """Test that AirPlay protocol is selected when user prefers AirPlay."""
-
-        # Mock config to return the full player ID as preferred, but still handle min/max volume
-        def _get_raw_config(
-            _player_id: str, key: str, _default: str | int | None = None
-        ) -> str | int | None:
-            if key == "min_volume":
-                return 0
-            if key == "max_volume":
-                return 100
-            return "airplay_AABBCCDDEEFF"
-
-        mock_mass.config.get_raw_player_config_value = MagicMock(side_effect=_get_raw_config)
-
-        controller = PlayerController(mock_mass)
-
-        # Create native player
-        sonos_provider = MockProvider("sonos", mass=mock_mass)
-        native_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Kantoor",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        native_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-
-        # Create AirPlay and DLNA protocol players
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        airplay_player = MockPlayer(
-            airplay_provider,
-            "airplay_AABBCCDDEEFF",
-            "Kantoor AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        dlna_player = MockPlayer(
-            dlna_provider,
-            "dlna_AABBCCDDEEFF",
-            "Kantoor DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        # Register players
-        controller._players = {
-            "sonos_123": native_player,
-            "airplay_AABBCCDDEEFF": airplay_player,
-            "dlna_AABBCCDDEEFF": dlna_player,
-        }
-
-        # Link protocols to native player
-        native_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_AABBCCDDEEFF",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                ),
-                OutputProtocol(
-                    output_protocol_id="dlna_AABBCCDDEEFF",
-                    name="DLNA",
-                    protocol_domain="dlna",
-                    priority=50,
-                ),
-            ]
-        )
-
-        # Select protocol
-        selected_player, output_protocol = controller._select_best_output_protocol(native_player)
-
-        # Should select AirPlay player (even though DLNA has lower priority value),
-        # because user preference overrides priority
-        assert selected_player == airplay_player
-        assert output_protocol is not None
-        assert output_protocol.output_protocol_id == "airplay_AABBCCDDEEFF"
-
-    def test_fallback_to_native_when_auto(self, mock_mass: MagicMock) -> None:
-        """Test that native playback is used when preference is auto."""
-
-        # Mock config to return "auto" as preferred, but still handle min/max volume
-        def _get_raw_config(
-            _player_id: str, key: str, _default: str | int | None = None
-        ) -> str | int | None:
-            if key == "min_volume":
-                return 0
-            if key == "max_volume":
-                return 100
-            return "auto"
-
-        mock_mass.config.get_raw_player_config_value = MagicMock(side_effect=_get_raw_config)
-
-        controller = PlayerController(mock_mass)
-        provider = MockProvider("sonos", mass=mock_mass)
-
-        native_player = MockPlayer(
-            provider,
-            "sonos_123",
-            "Kantoor",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        native_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-
-        controller._players = {"sonos_123": native_player}
-
-        # Select protocol with auto preference
-        selected_player, output_protocol = controller._select_best_output_protocol(native_player)
-
-        # Should select native player
-        assert selected_player == native_player
-        assert output_protocol is None  # None means native playback
-
-
-class TestPlayerGrouping:
-    """Tests for player grouping scenarios."""
-
-    def test_native_to_native_grouping(self, mock_mass: MagicMock) -> None:
-        """Test that native players from same provider can group together."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", mass=mock_mass)
-
-        # Create two Sonos players
-        player_a = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Living Room",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        player_a._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        player_a._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        player_a._attr_can_group_with = {"sonos_456"}
-        player_a._cache.clear()  # Clear cached properties after modifying attributes
-
-        player_b = MockPlayer(
-            sonos_provider,
-            "sonos_456",
-            "Kitchen",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-        player_b._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        player_b._cache.clear()
-
-        controller._players = {
-            "sonos_123": player_a,
-            "sonos_456": player_b,
-        }
-
-        # Translate members for native grouping
-        protocol_members, native_members, _, _ = controller._translate_members_for_protocols(
-            parent_player=player_a,
-            player_ids=["sonos_456"],
-            parent_protocol_player=None,
-            parent_protocol_domain=None,
-        )
-
-        # Should use native grouping (same provider)
-        assert len(native_members) == 1
-        assert "sonos_456" in native_members
-        assert len(protocol_members) == 0
-
-    def test_protocol_to_protocol_grouping(self, mock_mass: MagicMock) -> None:
-        """Test that protocol players can group via shared protocol."""
-        controller = PlayerController(mock_mass)
-
-        # Create two players with AirPlay protocol support
-        sonos_provider = MockProvider("sonos", mass=mock_mass)
-        wiim_provider = MockProvider("wiim", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-
-        # Sonos player
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Living Room",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._cache.clear()
-
-        # WiiM player
-        wiim_player = MockPlayer(
-            wiim_provider,
-            "wiim_456",
-            "Bedroom",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-        wiim_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        wiim_player._cache.clear()
-
-        # AirPlay protocol players
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Living Room (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay._attr_can_group_with = {"airplay_wiim"}
-        sonos_airplay._cache.clear()
-        sonos_airplay.update_state(signal_event=False)
-
-        wiim_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_wiim",
-            "Bedroom (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-
-        # Link protocol players to native players
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-        wiim_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_wiim",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-        controller._players = {
-            "sonos_123": sonos_player,
-            "wiim_456": wiim_player,
-            "airplay_sonos": sonos_airplay,
-            "airplay_wiim": wiim_airplay,
-        }
-
-        # Translate members for protocol grouping (via AirPlay)
-        protocol_members, native_members, protocol_player, _ = (
-            controller._translate_members_for_protocols(
-                parent_player=sonos_player,
-                player_ids=["wiim_456"],
-                parent_protocol_player=sonos_airplay,
-                parent_protocol_domain="airplay",
-            )
-        )
-
-        # Should use protocol grouping (AirPlay)
-        assert len(protocol_members) == 1
-        assert "airplay_wiim" in protocol_members
-        assert len(native_members) == 0
-        assert protocol_player == sonos_airplay
-
-    def test_hybrid_grouping(self, mock_mass: MagicMock) -> None:
-        """Test hybrid grouping: native + protocol players in same group."""
-        controller = PlayerController(mock_mass)
-
-        # Create Sonos players (native grouping capability)
-        sonos_provider = MockProvider("sonos", instance_id="sonos_instance", mass=mock_mass)
-        sonos_a = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Living Room",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_a._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_a._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_a._attr_can_group_with = {"sonos_456"}
-        sonos_a._cache.clear()
-
-        sonos_b = MockPlayer(
-            sonos_provider,
-            "sonos_456",
-            "Kitchen",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-        sonos_b._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_b._cache.clear()
-
-        # Create WiiM player with AirPlay protocol
-        wiim_provider = MockProvider("wiim", instance_id="wiim_instance", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", instance_id="airplay_instance", mass=mock_mass)
-
-        wiim_player = MockPlayer(
-            wiim_provider,
-            "wiim_789",
-            "Bedroom",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:03"},
-        )
-        wiim_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        wiim_player._cache.clear()
-
-        # AirPlay protocol players
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Living Room (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay._attr_can_group_with = {"airplay_wiim"}
-        sonos_airplay._cache.clear()
-        sonos_airplay.update_state(signal_event=False)
-
-        wiim_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_wiim",
-            "Bedroom (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:03"},
-        )
-
-        # Link AirPlay to Sonos A
-        sonos_a.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-        wiim_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_wiim",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-        wiim_player.set_active_output_protocol("airplay_wiim")
-        wiim_player.set_protocol_parent_id("airplay_wiim")
-
-        # Wire up mock_mass.players to controller so get_linked_protocol works
-        mock_mass.players = controller
-
-        controller._players = {
-            "sonos_123": sonos_a,
-            "sonos_456": sonos_b,
-            "wiim_789": wiim_player,
-            "airplay_sonos": sonos_airplay,
-            "airplay_wiim": wiim_airplay,
-        }
-
-        # Group Sonos B (native) + WiiM (via AirPlay) to Sonos A
-        protocol_members, native_members, _protocol_player, _ = (
-            controller._translate_members_for_protocols(
-                parent_player=sonos_a,
-                player_ids=["sonos_456", "wiim_789"],
-                parent_protocol_player=sonos_airplay,
-                parent_protocol_domain="airplay",
-            )
-        )
-
-        # Should have hybrid group: native Sonos B + protocol WiiM
-        assert len(native_members) == 1
-        assert "sonos_456" in native_members
-        assert len(protocol_members) == 1
-        assert "airplay_wiim" in protocol_members
-
-    def test_protocol_selection_requires_set_members(self, mock_mass: MagicMock) -> None:
-        """Test that only protocols with SET_MEMBERS support are selected for grouping."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", mass=mock_mass)
-        wiim_provider = MockProvider("wiim", mass=mock_mass)
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-
-        # Sonos player
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Living Room",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._cache.clear()
-
-        # WiiM player
-        wiim_player = MockPlayer(
-            wiim_provider,
-            "wiim_456",
-            "Bedroom",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-        wiim_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        wiim_player._cache.clear()
-
-        # DLNA protocol (does NOT support SET_MEMBERS)
-        sonos_dlna = MockPlayer(
-            dlna_provider,
-            "dlna_sonos",
-            "Living Room (DLNA)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        # Note: NO SET_MEMBERS feature
-
-        wiim_dlna = MockPlayer(
-            dlna_provider,
-            "dlna_wiim",
-            "Bedroom (DLNA)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-
-        # AirPlay protocol (DOES support SET_MEMBERS)
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Living Room (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay._attr_can_group_with = {"airplay_wiim"}
-        sonos_airplay._cache.clear()
-
-        wiim_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_wiim",
-            "Bedroom (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-        wiim_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        wiim_airplay._attr_can_group_with = {"airplay_sonos"}
-        wiim_airplay._cache.clear()
-
-        # Link protocols (DLNA has lower priority than AirPlay)
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="dlna_sonos",
-                    name="DLNA",
-                    protocol_domain="dlna",
-                    priority=50,  # Lower priority (higher number)
-                    available=True,
-                ),
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,  # Higher priority (lower number)
-                    available=True,
-                ),
-            ]
-        )
-        wiim_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="dlna_wiim",
-                    name="DLNA",
-                    protocol_domain="dlna",
-                    priority=50,
-                    available=True,
-                ),
-                OutputProtocol(
-                    output_protocol_id="airplay_wiim",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                ),
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "sonos_123": sonos_player,
-            "wiim_456": wiim_player,
-            "dlna_sonos": sonos_dlna,
-            "dlna_wiim": wiim_dlna,
-            "airplay_sonos": sonos_airplay,
-            "airplay_wiim": wiim_airplay,
-        }
-
-        # Update state after modifying attributes
-        sonos_dlna.update_state(signal_event=False)
-        wiim_dlna.update_state(signal_event=False)
-        sonos_airplay.update_state(signal_event=False)
-        wiim_airplay.update_state(signal_event=False)
-
-        # Translate members - should skip DLNA (no SET_MEMBERS) and select AirPlay
-        protocol_members, _native_members, protocol_player, protocol_domain = (
-            controller._translate_members_for_protocols(
-                parent_player=sonos_player,
-                player_ids=["wiim_456"],
-                parent_protocol_player=None,
-                parent_protocol_domain=None,
-            )
-        )
-
-        # Should select AirPlay (supports SET_MEMBERS) not DLNA
-        assert len(protocol_members) == 1
-        assert "airplay_wiim" in protocol_members
-        assert protocol_domain == "airplay"
-        assert protocol_player == sonos_airplay
-
-
-class TestJoinActiveNativeSession:
-    """
-    Grouping a child onto a parent that is already playing natively.
-
-    A child's preferred output protocol must only steer protocol selection when the child
-    initiates its own playback. When the child joins a parent that already holds an active
-    native session, it should adopt native grouping if compatible, instead of forcing the
-    whole group onto the child's preferred protocol.
-    """
-
-    @staticmethod
-    def _mark_native_playing(player: MockPlayer) -> None:
-        """Put the player into a live native playback session."""
-        player._attr_playback_state = PlaybackState.PLAYING
-        player._cache.clear()
-        player.set_active_output_protocol("native")
-
-    @staticmethod
-    def _link_airplay(native_player: MockPlayer, airplay_id: str) -> None:
-        """Link an AirPlay protocol player to a native player."""
-        native_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id=airplay_id,
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-    def _build_topology(
-        self, mock_mass: MagicMock
-    ) -> tuple[PlayerController, dict[str, MockPlayer]]:
-        """
-        Build parent Sonos A + child Sonos B, both AirPlay-capable and natively groupable.
-
-        The parent also exposes an AirPlay protocol player that supports SET_MEMBERS, so the
-        child's preferred AirPlay protocol *would* be selectable if it were given priority.
-        """
-        controller = PlayerController(mock_mass)
-        sonos_provider = MockProvider("sonos", instance_id="sonos_instance", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", instance_id="airplay_instance", mass=mock_mass)
-
-        sonos_a = MockPlayer(
-            sonos_provider,
-            "sonos_a",
-            "Office",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_a._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_a._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_a._attr_can_group_with = {"sonos_b"}
-        sonos_a._cache.clear()
-
-        sonos_b = MockPlayer(
-            sonos_provider,
-            "sonos_b",
-            "Bathroom",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-        sonos_b._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_b._attr_can_group_with = {"sonos_a"}
-        sonos_b._cache.clear()
-
-        airplay_a = MockPlayer(
-            airplay_provider,
-            "airplay_a",
-            "Office (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        airplay_a._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        airplay_a._attr_can_group_with = {"airplay_b"}
-        airplay_a._cache.clear()
-
-        airplay_b = MockPlayer(
-            airplay_provider,
-            "airplay_b",
-            "Bathroom (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-        airplay_b._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        airplay_b._attr_can_group_with = {"airplay_a"}
-        airplay_b._cache.clear()
-
-        self._link_airplay(sonos_a, "airplay_a")
-        self._link_airplay(sonos_b, "airplay_b")
-
-        mock_mass.players = controller
-        players = {
-            "sonos_a": sonos_a,
-            "sonos_b": sonos_b,
-            "airplay_a": airplay_a,
-            "airplay_b": airplay_b,
-        }
-        controller._players = dict(players)
-        for player in players.values():
-            player.update_state(signal_event=False)
-        return controller, players
-
-    def _add_airplay_only_child(
-        self, controller: PlayerController, players: dict[str, MockPlayer], mock_mass: MagicMock
-    ) -> None:
-        """
-        Add a WiiM child that can only group via AirPlay (no native grouping with Sonos).
-
-        Different provider instance and absent from the parent's can_group_with, so
-        _can_use_native_grouping returns False for it.
-        """
-        wiim_provider = MockProvider("wiim", instance_id="wiim_instance", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", instance_id="airplay_instance", mass=mock_mass)
-        wiim_c = MockPlayer(
-            wiim_provider,
-            "wiim_c",
-            "Bedroom",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:03"},
-        )
-        wiim_c._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        wiim_c._cache.clear()
-        airplay_c = MockPlayer(
-            airplay_provider,
-            "airplay_c",
-            "Bedroom (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:03"},
-        )
-        airplay_c._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        airplay_c._attr_can_group_with = {"airplay_a"}
-        airplay_c._cache.clear()
-        self._link_airplay(wiim_c, "airplay_c")
-        # Allow the parent's AirPlay protocol to group with the new AirPlay child.
-        players["airplay_a"]._attr_can_group_with = {"airplay_b", "airplay_c"}
-        players["airplay_a"]._cache.clear()
-        controller._players["wiim_c"] = wiim_c
-        controller._players["airplay_c"] = airplay_c
-        wiim_c.update_state(signal_event=False)
-        airplay_c.update_state(signal_event=False)
-
-    def test_native_active_parent_ignores_child_preferred_protocol(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """A child joining a natively-playing parent groups natively, not via preferred AirPlay."""
-
-        def _get_raw(
-            player_id: str, key: str, default: str | int | None = None
-        ) -> str | int | None:
-            if key == CONF_PREFERRED_OUTPUT_PROTOCOL and player_id == "sonos_b":
-                return "airplay_b"
-            if key == "min_volume":
-                return 0
-            if key == "max_volume":
-                return 100
-            return default if default is not None else "auto"
-
-        mock_mass.config.get_raw_player_config_value = MagicMock(side_effect=_get_raw)
-
-        controller, players = self._build_topology(mock_mass)
-        # Parent A is already playing natively.
-        self._mark_native_playing(players["sonos_a"])
-
-        protocol_members, native_members, _, _ = controller._translate_members_for_protocols(
-            parent_player=players["sonos_a"],
-            player_ids=["sonos_b"],
-            parent_protocol_player=None,
-            parent_protocol_domain=None,
-        )
-
-        # Native grouping is used; the child's AirPlay preference is ignored on join.
-        assert native_members == ["sonos_b"]
-        assert protocol_members == []
-
-    def test_fresh_group_still_honors_child_preferred_protocol(self, mock_mass: MagicMock) -> None:
-        """When the parent is not playing, the child's preferred protocol still steers selection."""
-
-        def _get_raw(
-            player_id: str, key: str, default: str | int | None = None
-        ) -> str | int | None:
-            if key == CONF_PREFERRED_OUTPUT_PROTOCOL and player_id == "sonos_b":
-                return "airplay_b"
-            if key == "min_volume":
-                return 0
-            if key == "max_volume":
-                return 100
-            return default if default is not None else "auto"
-
-        mock_mass.config.get_raw_player_config_value = MagicMock(side_effect=_get_raw)
-
-        controller, players = self._build_topology(mock_mass)
-        # Parent A has no active session (active_output_protocol stays None).
-        assert players["sonos_a"].active_output_protocol is None
-
-        protocol_members, native_members, _, protocol_domain = (
-            controller._translate_members_for_protocols(
-                parent_player=players["sonos_a"],
-                player_ids=["sonos_b"],
-                parent_protocol_player=None,
-                parent_protocol_domain=None,
-            )
-        )
-
-        # Same topology as the active-native case, but here the preference applies.
-        assert protocol_members == ["airplay_b"]
-        assert native_members == []
-        assert protocol_domain == "airplay"
-
-    def test_idle_parent_with_stale_native_protocol_honors_child_preferred(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """A stopped parent (active protocol lingers briefly) does not force the native-join path."""
-
-        def _get_raw(
-            player_id: str, key: str, default: str | int | None = None
-        ) -> str | int | None:
-            if key == CONF_PREFERRED_OUTPUT_PROTOCOL and player_id == "sonos_b":
-                return "airplay_b"
-            if key == "min_volume":
-                return 0
-            if key == "max_volume":
-                return 100
-            return default if default is not None else "auto"
-
-        mock_mass.config.get_raw_player_config_value = MagicMock(side_effect=_get_raw)
-
-        controller, players = self._build_topology(mock_mass)
-        # Parent A stopped: active protocol still reads "native" but playback is idle.
-        players["sonos_a"].set_active_output_protocol("native")
-        assert players["sonos_a"].state.playback_state == PlaybackState.IDLE
-
-        protocol_members, native_members, _, protocol_domain = (
-            controller._translate_members_for_protocols(
-                parent_player=players["sonos_a"],
-                player_ids=["sonos_b"],
-                parent_protocol_player=None,
-                parent_protocol_domain=None,
-            )
-        )
-
-        # No live session to join, so the child's preference applies.
-        assert protocol_members == ["airplay_b"]
-        assert native_members == []
-        assert protocol_domain == "airplay"
-
-    def test_native_active_parent_airplay_only_child_uses_protocol(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """An AirPlay-only child (cannot group natively) still joins via its preferred protocol."""
-
-        def _get_raw(
-            player_id: str, key: str, default: str | int | None = None
-        ) -> str | int | None:
-            if key == CONF_PREFERRED_OUTPUT_PROTOCOL and player_id == "wiim_c":
-                return "airplay_c"
-            if key == "min_volume":
-                return 0
-            if key == "max_volume":
-                return 100
-            return default if default is not None else "auto"
-
-        mock_mass.config.get_raw_player_config_value = MagicMock(side_effect=_get_raw)
-
-        controller, players = self._build_topology(mock_mass)
-        self._add_airplay_only_child(controller, players, mock_mass)
-        self._mark_native_playing(players["sonos_a"])
-
-        protocol_members, native_members, _, protocol_domain = (
-            controller._translate_members_for_protocols(
-                parent_player=players["sonos_a"],
-                player_ids=["wiim_c"],
-                parent_protocol_player=None,
-                parent_protocol_domain=None,
-            )
-        )
-
-        # No native path exists for the WiiM, so it falls back to AirPlay grouping.
-        assert protocol_members == ["airplay_c"]
-        assert native_members == []
-        assert protocol_domain == "airplay"
-
-    def test_native_active_parent_protocol_only_child_switches_via_common_protocol(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        A child with no native path (and no explicit preference) still forces the switch.
-
-        Even without a configured preferred protocol, a child that can only reach the group via
-        a shared protocol (here AirPlay, which the natively-playing parent also supports) is
-        grouped via that protocol - moving the group onto it.
-        """
-        controller, players = self._build_topology(mock_mass)
-        self._add_airplay_only_child(controller, players, mock_mass)
-        self._mark_native_playing(players["sonos_a"])
-
-        # No preferred_output_protocol override - the WiiM resolves via the common-protocol path.
-        protocol_members, native_members, _, protocol_domain = (
-            controller._translate_members_for_protocols(
-                parent_player=players["sonos_a"],
-                player_ids=["wiim_c"],
-                parent_protocol_player=None,
-                parent_protocol_domain=None,
-            )
-        )
-
-        assert protocol_members == ["airplay_c"]
-        assert native_members == []
-        assert protocol_domain == "airplay"
-
-    @pytest.mark.parametrize(
-        "member_order",
-        [["wiim_c", "sonos_b"], ["sonos_b", "wiim_c"]],
+            True,
+            id="native",
+        ),
+        pytest.param(
+            "wiim",
+            ProtocolRole.CONTROL,
+            {IdentifierType.MAC_ADDRESS: "00:0E:58:12:34:56"},
+            True,
+            id="control",
+        ),
+        pytest.param(
+            "airplay",
+            ProtocolRole.AUDIO,
+            {IdentifierType.AIRPLAY_ID: "ap000e58123456"},
+            False,
+            id="audio",
+        ),
+    ],
+)
+def test_identity_of_a_protocol_reports_its_device_and_its_role(
+    domain: str,
+    role: ProtocolRole,
+    identifiers: dict[IdentifierType, str],
+    native: bool,
+) -> None:
+    """A protocol reports its identifiers, its own domain and whether it stands for the device."""
+    controller, mass = _server()
+    protocol = MockProtocol(
+        MockProvider(domain, mass=mass), "protocol_1", "Speaker", role, identifiers
     )
-    def test_native_active_parent_keeps_mixed_batch_cohesive(
-        self, mock_mass: MagicMock, member_order: list[str]
-    ) -> None:
-        """
-        A mixed batch stays cohesive on one protocol regardless of member order.
 
-        When an AirPlay-only child forces the group onto AirPlay, the natively-groupable Sonos
-        child adopts that same protocol rather than splitting off into a native sub-group -
-        whether it is added before or after the AirPlay-only child.
-        """
-        controller, players = self._build_topology(mock_mass)
-        self._add_airplay_only_child(controller, players, mock_mass)
-        self._mark_native_playing(players["sonos_a"])
-
-        protocol_members, native_members, _, protocol_domain = (
-            controller._translate_members_for_protocols(
-                parent_player=players["sonos_a"],
-                player_ids=member_order,
-                parent_protocol_player=None,
-                parent_protocol_domain=None,
-            )
-        )
-
-        assert native_members == []
-        assert set(protocol_members) == {"airplay_c", "airplay_b"}
-        assert protocol_domain == "airplay"
-
-
-class TestCanGroupWith:
-    """Tests for can_group_with property with three scenarios."""
-
-    def test_scenario_1_native_active_only_native_players(self, mock_mass: MagicMock) -> None:
-        """Test Scenario 1: Native playback active -> all protocols shown (new behavior)."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", instance_id="sonos_instance", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", instance_id="airplay_instance", mass=mock_mass)
-
-        # Create Sonos player with native and AirPlay support
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Living Room",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_player._attr_can_group_with = {"sonos_456"}
-        sonos_player._cache.clear()
-        sonos_player.set_active_output_protocol("native")
-
-        # Create another Sonos player
-        sonos_player_b = MockPlayer(
-            sonos_provider,
-            "sonos_456",
-            "Kitchen",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-
-        # Create AirPlay protocol player
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Living Room (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay._attr_can_group_with = {"airplay_other"}
-        sonos_airplay._cache.clear()
-        sonos_airplay.set_protocol_parent_id("sonos_123")
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-        # Wire up mock_mass.players to controller so get_linked_protocol works
-        mock_mass.players = controller
-
-        controller._players = {
-            "sonos_123": sonos_player,
-            "sonos_456": sonos_player_b,
-            "airplay_sonos": sonos_airplay,
-        }
-
-        # Update state after modifying attributes and registering with controller
-        sonos_player.update_state(signal_event=False)
-        sonos_player_b.update_state(signal_event=False)
-        sonos_airplay.update_state(signal_event=False)
-
-        # Get can_group_with while native is active
-        groupable = sonos_player.state.can_group_with
-
-        # NEW BEHAVIOR: Should show both native AND protocol players
-        # even when native protocol is active
-        assert "sonos_456" in groupable  # Native Sonos player
-        # Note: airplay_other is not registered in controller._players, so it won't appear
-        # But the logic should still allow showing AirPlay options if they were registered
-
-    def test_scenario_2_protocol_active_hybrid_groups(self, mock_mass: MagicMock) -> None:
-        """Test Scenario 2: Protocol active -> show all protocols (new behavior)."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", instance_id="sonos_instance", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", instance_id="airplay_instance", mass=mock_mass)
-
-        # Create Sonos player with AirPlay active
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Living Room",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_player._attr_can_group_with = {"sonos_456"}
-        sonos_player._cache.clear()
-
-        # Create another Sonos player
-        sonos_player_b = MockPlayer(
-            sonos_provider,
-            "sonos_456",
-            "Kitchen",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-
-        # Create AirPlay protocol player
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Living Room (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay._attr_can_group_with = {"airplay_other"}
-        sonos_airplay._cache.clear()
-        sonos_airplay.set_protocol_parent_id("sonos_123")
-
-        # Create another device with AirPlay
-        wiim_player = MockPlayer(
-            sonos_provider,
-            "wiim_789",
-            "Bedroom",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:03"},
-        )
-
-        airplay_other = MockPlayer(
-            airplay_provider,
-            "airplay_other",
-            "Bedroom (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:03"},
-        )
-        airplay_other._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        airplay_other._attr_can_group_with = {"airplay_sonos"}
-        airplay_other._cache.clear()
-        airplay_other.set_protocol_parent_id("wiim_789")
-
-        wiim_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_other",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                ),
-            ]
-        )
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-        sonos_player.set_active_output_protocol("airplay_sonos")
-
-        # Wire up mock_mass.players to controller so get_linked_protocol works
-        mock_mass.players = controller
-
-        controller._players = {
-            "sonos_123": sonos_player,
-            "sonos_456": sonos_player_b,
-            "wiim_789": wiim_player,
-            "airplay_sonos": sonos_airplay,
-            "airplay_other": airplay_other,
-        }
-
-        # Clear cache after setting linked protocols
-        sonos_player._cache.clear()
-        wiim_player._cache.clear()
-
-        # Update state after modifying attributes and registering with controller
-        # IMPORTANT: Update protocol players FIRST, then parent players
-        sonos_airplay.update_state(signal_event=False)
-        airplay_other.update_state(signal_event=False)
-        sonos_player.update_state(signal_event=False)
-        sonos_player_b.update_state(signal_event=False)
-        wiim_player.update_state(signal_event=False)
-
-        # Get can_group_with while AirPlay is active
-        groupable = sonos_player.state.can_group_with
-
-        # NEW BEHAVIOR: Should show ALL protocols + native players
-        # regardless of which protocol is active
-        assert "sonos_456" in groupable  # Native Sonos player
-        assert "wiim_789" in groupable  # Via airplay_other protocol
-
-    def test_scenario_3_no_active_output_all_protocols_shown(self, mock_mass: MagicMock) -> None:
-        """Test Scenario 3: No active output -> show all compatible protocols + native."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", instance_id="sonos_instance", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", instance_id="airplay_instance", mass=mock_mass)
-        dlna_provider = MockProvider("dlna", instance_id="dlna_instance", mass=mock_mass)
-
-        # Create Sonos player (no active protocol)
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Living Room",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_player._attr_can_group_with = {"sonos_456"}
-        sonos_player._cache.clear()
-        # No active output protocol set
-
-        # Create another Sonos player
-        sonos_player_b = MockPlayer(
-            sonos_provider,
-            "sonos_456",
-            "Kitchen",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-
-        # Create AirPlay protocol player (supports SET_MEMBERS)
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Living Room (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay._attr_can_group_with = {"airplay_other"}
-        sonos_airplay._cache.clear()
-        sonos_airplay.set_protocol_parent_id("sonos_123")
-
-        # Create DLNA protocol player (does NOT support SET_MEMBERS)
-        sonos_dlna = MockPlayer(
-            dlna_provider,
-            "dlna_sonos",
-            "Living Room (DLNA)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        # No SET_MEMBERS support
-        sonos_dlna._attr_can_group_with = {"dlna_other"}
-        sonos_dlna.set_protocol_parent_id("sonos_123")
-
-        # Another device
-        wiim_player = MockPlayer(
-            sonos_provider,
-            "wiim_789",
-            "Bedroom",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:03"},
-        )
-
-        airplay_other = MockPlayer(
-            airplay_provider,
-            "airplay_other",
-            "Bedroom (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:03"},
-        )
-        airplay_other._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        airplay_other._attr_can_group_with = {"airplay_sonos"}
-        airplay_other._cache.clear()
-        airplay_other.set_protocol_parent_id("wiim_789")
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                ),
-                OutputProtocol(
-                    output_protocol_id="dlna_sonos",
-                    name="DLNA",
-                    protocol_domain="dlna",
-                    priority=50,
-                    available=True,
-                ),
-            ]
-        )
-
-        wiim_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_other",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                ),
-            ]
-        )
-
-        # Clear cache after setting linked protocols (output_protocols is cached)
-        sonos_player._cache.clear()
-        wiim_player._cache.clear()
-
-        # Wire up mock_mass.players to controller so get_linked_protocol works
-        mock_mass.players = controller
-
-        controller._players = {
-            "sonos_123": sonos_player,
-            "sonos_456": sonos_player_b,
-            "wiim_789": wiim_player,
-            "airplay_sonos": sonos_airplay,
-            "airplay_other": airplay_other,
-            "dlna_sonos": sonos_dlna,
-        }
-
-        # Update state after modifying attributes and registering with controller
-        # Note: set_linked_output_protocols calls trigger_player_update, but since mass.players
-        # is a MagicMock, we need to manually call update_state
-        # IMPORTANT: Update protocol players FIRST, then parent players, because parent players
-        # access protocol_player.state.can_group_with during their update_state()
-        sonos_airplay.update_state(signal_event=False)
-        airplay_other.update_state(signal_event=False)
-        sonos_dlna.update_state(signal_event=False)
-        sonos_player.update_state(signal_event=False)
-        sonos_player_b.update_state(signal_event=False)
-        wiim_player.update_state(signal_event=False)
-
-        # Get can_group_with with no active protocol
-        groupable = sonos_player.state.can_group_with
-
-        # Should show native players + AirPlay players (supports SET_MEMBERS)
-        # but NOT DLNA players (no SET_MEMBERS support)
-        assert "sonos_456" in groupable
-        assert "wiim_789" in groupable  # Via AirPlay protocol
-        # DLNA players should not be shown since DLNA doesn't support SET_MEMBERS
-
-
-class TestNativePlayerProtocolGrouping:
-    """Tests for grouping between native PLAYER type and PROTOCOL type AirPlay players."""
-
-    def test_native_airplay_player_sees_protocol_players_as_visible_parents(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Test that a native PLAYER type translates protocol players to visible parents."""
-        controller = PlayerController(mock_mass)
-
-        airplay_provider = MockProvider("airplay", instance_id="airplay", mass=mock_mass)
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-
-        # HomePod: native AirPlay PLAYER (not PROTOCOL)
-        homepod = MockPlayer(airplay_provider, "homepod_1", "Office")
-        homepod._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        homepod._attr_can_group_with = {"airplay"}  # Provider instance ID
-        homepod._cache.clear()
-
-        # Sonos native player (visible to the user)
-        sonos_player = MockPlayer(sonos_provider, "sonos_1", "Kitchen")
-        sonos_player._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_player._cache.clear()
-
-        # AirPlay protocol player for the Sonos (hidden, linked to sonos_player)
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos_1",
-            "Kitchen (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay._attr_can_group_with = {"airplay"}
-        sonos_airplay._cache.clear()
-        sonos_airplay.set_protocol_parent_id("sonos_1")
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos_1",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        mock_mass.get_provider = MagicMock(return_value=airplay_provider)
-
-        controller._players = {
-            "homepod_1": homepod,
-            "sonos_1": sonos_player,
-            "airplay_sonos_1": sonos_airplay,
-        }
-
-        # Mark players as initialized so they are returned by all_players()
-        homepod.set_initialized()
-        sonos_player.set_initialized()
-        sonos_airplay.set_initialized()
-
-        # Update protocol players first, then parents
-        sonos_airplay.update_state(signal_event=False)
-        sonos_player.update_state(signal_event=False)
-        homepod.update_state(signal_event=False)
-
-        groupable = homepod.state.can_group_with
-
-        # HomePod should see Sonos's VISIBLE player, not the hidden protocol player
-        assert "sonos_1" in groupable
-        assert "airplay_sonos_1" not in groupable  # Hidden protocol ID must NOT appear
-
-    def test_protocol_linked_player_sees_native_airplay_player(self, mock_mass: MagicMock) -> None:
-        """Test that a player with linked AirPlay protocol sees native PLAYER type players."""
-        controller = PlayerController(mock_mass)
-
-        airplay_provider = MockProvider("airplay", instance_id="airplay", mass=mock_mass)
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-
-        # HomePod: native AirPlay PLAYER
-        homepod = MockPlayer(airplay_provider, "homepod_1", "Office")
-        homepod._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        homepod._attr_can_group_with = {"airplay"}
-        homepod._cache.clear()
-
-        # Sonos native player (visible to the user)
-        sonos_player = MockPlayer(sonos_provider, "sonos_1", "Kitchen")
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_player._attr_can_group_with = set()  # No native Sonos grouping peers
-        sonos_player._cache.clear()
-
-        # AirPlay protocol player for the Sonos (hidden, linked to sonos_player)
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos_1",
-            "Kitchen (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay._attr_can_group_with = {"airplay"}  # Provider instance ID
-        sonos_airplay._cache.clear()
-        sonos_airplay.set_protocol_parent_id("sonos_1")
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos_1",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        mock_mass.get_provider = MagicMock(return_value=airplay_provider)
-
-        controller._players = {
-            "homepod_1": homepod,
-            "sonos_1": sonos_player,
-            "airplay_sonos_1": sonos_airplay,
-        }
-
-        # Mark players as initialized so they are returned by all_players()
-        homepod.set_initialized()
-        sonos_player.set_initialized()
-        sonos_airplay.set_initialized()
-
-        # Update protocol players first, then parents
-        sonos_airplay.update_state(signal_event=False)
-        homepod.update_state(signal_event=False)
-        sonos_player.update_state(signal_event=False)
-
-        groupable = sonos_player.state.can_group_with
-
-        # Sonos should see HomePod via its linked AirPlay protocol's can_group_with
-        assert "homepod_1" in groupable
-
-
-class TestProtocolSwitchingDuringPlayback:
-    """Tests for dynamic protocol switching when group members change during playback."""
-
-    async def test_no_protocol_set_during_grouping_without_playback(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Test that no protocol is set when grouping players without active playback."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", instance_id="sonos_instance", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", instance_id="airplay_instance", mass=mock_mass)
-
-        # Create Sonos player with AirPlay support
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Living Room",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_player._attr_can_group_with = {"sonos_456"}
-
-        # Create another Sonos player
-        sonos_player_b = MockPlayer(
-            sonos_provider,
-            "sonos_456",
-            "Kitchen",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-        sonos_player_b._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-
-        # Create AirPlay protocol player
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Living Room (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay.set_protocol_parent_id("sonos_123")
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "sonos_123": sonos_player,
-            "sonos_456": sonos_player_b,
-            "airplay_sonos": sonos_airplay,
-        }
-
-        # Group players via protocol (simulate grouping through AirPlay)
-        # This should NOT set active_output_protocol anymore
-        await controller._forward_protocol_set_members(
-            parent_player=sonos_player,
-            parent_protocol_player=sonos_airplay,
-            protocol_members_to_add=["airplay_other"],  # Add a protocol member
-            protocol_members_to_remove=[],
-        )
-
-        # NEW BEHAVIOR: Protocol should NOT be set during grouping without playback
-        # After grouping, protocol should not be activated until playback starts
-        assert sonos_player.active_output_protocol is None
-
-    async def test_protocol_selected_at_playback_time(self, mock_mass: MagicMock) -> None:
-        """Test that protocol is selected when playback starts, not during grouping."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", instance_id="sonos_instance", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", instance_id="airplay_instance", mass=mock_mass)
-
-        # Create Sonos player with AirPlay support
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Living Room",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-
-        # Create AirPlay protocol player with group members
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Living Room (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_airplay.set_protocol_parent_id("sonos_123")
-        # Simulate that AirPlay protocol has group members (needs >1 for grouping check)
-        sonos_airplay._attr_group_members = ["airplay_sonos", "airplay_other"]
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "sonos_123": sonos_player,
-            "airplay_sonos": sonos_airplay,
-        }
-
-        # Update state to apply group members to state
-        sonos_airplay.update_state(signal_event=False)
-        sonos_player.update_state(signal_event=False)
-
-        # Protocol should not be set yet
-        assert sonos_player.active_output_protocol is None
-
-        # Select protocol for playback
-        selected_player, output_protocol = controller._select_best_output_protocol(sonos_player)
-
-        # Should select AirPlay protocol because it has group members (Priority 1)
-        assert selected_player == sonos_airplay
-        assert output_protocol is not None
-        assert output_protocol.output_protocol_id == "airplay_sonos"
-
-    async def test_no_restart_from_handle_set_members(self, mock_mass: MagicMock) -> None:
-        """
-        Test that _handle_set_members does NOT restart playback.
-
-        Protocol switching and playback restarts are handled in _forward_protocol_set_members,
-        not in _handle_set_members. This test verifies that _handle_set_members doesn't
-        trigger any redundant playback restarts.
-        """
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", instance_id="sonos_instance", mass=mock_mass)
-        airplay_provider = MockProvider("airplay", instance_id="airplay_instance", mass=mock_mass)
-
-        # Create Sonos player currently playing via AirPlay
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Living Room",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_player._attr_playback_state = PlaybackState.PLAYING
-        sonos_player._attr_group_members = ["sonos_123", "sonos_456"]
-
-        # Create another Sonos player in the group (member of sonos_123's group)
-        sonos_player_b = MockPlayer(
-            sonos_provider,
-            "sonos_456",
-            "Kitchen",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
-        )
-        sonos_player_b._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        # sonos_player_b's synced_to is derived from group_members, not a direct attribute
-
-        # Create AirPlay protocol player (was used for grouping)
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Living Room (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay.set_protocol_parent_id("sonos_123")
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "sonos_123": sonos_player,
-            "sonos_456": sonos_player_b,
-            "airplay_sonos": sonos_airplay,
-        }
-
-        # Update state and set active output protocol AFTER registering with controller
-        sonos_player.update_state(signal_event=False)
-        sonos_player_b.update_state(signal_event=False)
-        sonos_airplay.update_state(signal_event=False)
-
-        # Set active output protocol (must be done after controller is set up)
-        sonos_player.set_active_output_protocol("airplay_sonos")
-
-        # Track if cmd_resume was called
-        resume_called = False
-
-        async def mock_cmd_resume(
-            player_id: str,  # noqa: ARG001
-            source: str | None = None,  # noqa: ARG001
-            media: PlayerMedia | None = None,  # noqa: ARG001
-        ) -> None:
-            nonlocal resume_called
-            resume_called = True
-
-        controller.cmd_resume = mock_cmd_resume  # type: ignore[method-assign]
-
-        # Remove member - now only the parent player is left
-        # After removal, _select_best_output_protocol would return native
-        sonos_player._attr_group_members = ["sonos_123"]
-        sonos_player._cache.clear()
-
-        # Call _handle_set_members directly to trigger the protocol change check
-        await controller._handle_set_members(
-            sonos_player,
-            player_ids_to_add=None,
-            player_ids_to_remove=["sonos_456"],
-        )
-
-        # Playback should NOT have been restarted because we're going back to native
-        assert not resume_called, "cmd_resume should not be called when switching to native"
-
-
-class TestNativeProtocolPlayerGrouping:
-    """Tests for grouping with native protocol players (e.g., native AirPlay like Apple TV)."""
-
-    def test_native_airplay_groups_with_protocol_linked_player(self, mock_mass: MagicMock) -> None:
-        """
-        Test grouping a native AirPlay player (Apple TV) with a protocol-linked player (Sonos).
-
-        This tests the scenario where:
-        - Apple TV is a native AirPlay PLAYER (not PROTOCOL type)
-        - Sonos has AirPlay as a linked protocol
-        - Apple TV groups with Sonos via the common AirPlay protocol
-        """
-        controller = PlayerController(mock_mass)
-
-        airplay_provider = MockProvider("airplay", instance_id="airplay", mass=mock_mass)
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-
-        # Apple TV: native AirPlay PLAYER (supports grouping via AirPlay)
-        apple_tv = MockPlayer(airplay_provider, "apple_tv_1", "Apple TV Slaapkamer")
-        apple_tv._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        apple_tv._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        apple_tv._attr_can_group_with = {"airplay"}  # Provider instance ID
-        apple_tv._cache.clear()
-
-        # Sonos native player (visible)
-        sonos_player = MockPlayer(sonos_provider, "sonos_badkamer", "Badkamer")
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_player._cache.clear()
-
-        # AirPlay protocol player for Sonos (hidden, linked to sonos)
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Badkamer (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sonos_airplay._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sonos_airplay._attr_can_group_with = {"airplay"}
-        sonos_airplay._cache.clear()
-        sonos_airplay.set_protocol_parent_id("sonos_badkamer")
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "apple_tv_1": apple_tv,
-            "sonos_badkamer": sonos_player,
-            "airplay_sonos": sonos_airplay,
-        }
-
-        # Update states
-        sonos_airplay.update_state(signal_event=False)
-        sonos_player.update_state(signal_event=False)
-        apple_tv.update_state(signal_event=False)
-
-        # Translate members for grouping Sonos to Apple TV
-        protocol_members, _native_members, protocol_player, protocol_domain = (
-            controller._translate_members_for_protocols(
-                parent_player=apple_tv,
-                player_ids=["sonos_badkamer"],
-                parent_protocol_player=None,
-                parent_protocol_domain=None,
-            )
-        )
-
-        # Should find common AirPlay protocol
-        assert len(protocol_members) == 1
-        assert "airplay_sonos" in protocol_members
-        assert protocol_domain == "airplay"
-        # For native AirPlay player, protocol_player should be the Apple TV itself
-        assert protocol_player == apple_tv
-
-    def test_get_output_protocol_by_domain_finds_native(self, mock_mass: MagicMock) -> None:
-        """Test that get_output_protocol_by_domain finds native protocol."""
-        controller = PlayerController(mock_mass)
-
-        airplay_provider = MockProvider("airplay", instance_id="airplay", mass=mock_mass)
-
-        # Native AirPlay player
-        apple_tv = MockPlayer(airplay_provider, "apple_tv_1", "Apple TV")
-        apple_tv._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        apple_tv._cache.clear()
-
-        mock_mass.players = controller
-        controller._players = {"apple_tv_1": apple_tv}
-
-        apple_tv.update_state(signal_event=False)
-
-        # Should find native AirPlay protocol
-        protocol = apple_tv.get_output_protocol_by_domain("airplay")
-        assert protocol is not None
-        assert protocol.output_protocol_id == "native"
-        assert protocol.protocol_domain == "airplay"
-        assert protocol.is_native is True
-
-
-class TestFinalGroupMembersTranslation:
-    """Tests for __final_group_members translation of protocol player IDs."""
-
-    def test_final_group_members_translates_protocol_ids(self, mock_mass: MagicMock) -> None:
-        """
-        Test that __final_group_members translates protocol player IDs to visible IDs.
-
-        When a native AirPlay player (Apple TV) has protocol players in its group_members,
-        the final state should show the visible parent player IDs instead.
-        """
-        controller = PlayerController(mock_mass)
-
-        airplay_provider = MockProvider("airplay", instance_id="airplay", mass=mock_mass)
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-
-        # Apple TV with group members containing a protocol player ID
-        apple_tv = MockPlayer(airplay_provider, "apple_tv_1", "Apple TV")
-        apple_tv._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        apple_tv._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        apple_tv._attr_group_members = ["apple_tv_1", "airplay_sonos"]
-        apple_tv._cache.clear()
-
-        # Sonos visible player
-        sonos_player = MockPlayer(sonos_provider, "sonos_1", "Sonos")
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._cache.clear()
-
-        # AirPlay protocol player for Sonos
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Sonos (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sonos_airplay._cache.clear()
-        sonos_airplay.set_protocol_parent_id("sonos_1")
-
-        mock_mass.players = controller
-        controller._players = {
-            "apple_tv_1": apple_tv,
-            "sonos_1": sonos_player,
-            "airplay_sonos": sonos_airplay,
-        }
-
-        sonos_airplay.update_state(signal_event=False)
-        sonos_player.update_state(signal_event=False)
-        apple_tv.update_state(signal_event=False)
-
-        # Final group_members should show visible player IDs
-        final_members = apple_tv.state.group_members
-        assert "apple_tv_1" in final_members
-        assert "sonos_1" in final_members
-        # Protocol player ID should NOT appear in final state
-        assert "airplay_sonos" not in final_members
-
-
-class TestFinalActiveGroupTranslation:
-    """Tests for __final_active_group with translated protocol player IDs."""
-
-    def test_active_group_uses_translated_group_members(self, mock_mass: MagicMock) -> None:
-        """Test that visible players resolve active_group from translated group members."""
-        controller = PlayerController(mock_mass)
-
-        group_provider = MockProvider(
-            "universal_group", instance_id="universal_group", mass=mock_mass
-        )
-        airplay_provider = MockProvider("airplay", instance_id="airplay", mass=mock_mass)
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-
-        group_player = MockPlayer(
-            group_provider,
-            "group_1",
-            "House Group",
-            player_type=PlayerType.GROUP,
-        )
-        group_player._attr_playback_state = PlaybackState.PLAYING
-        group_player._attr_group_members = ["airplay_sonos"]
-        group_player._cache.clear()
-
-        sonos_player = MockPlayer(sonos_provider, "sonos_1", "Sonos")
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._cache.clear()
-
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Sonos (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sonos_airplay.set_protocol_parent_id("sonos_1")
-        sonos_airplay._cache.clear()
-
-        mock_mass.players = controller
-        controller._players = {
-            "group_1": group_player,
-            "sonos_1": sonos_player,
-            "airplay_sonos": sonos_airplay,
-        }
-
-        group_player.set_initialized()
-        sonos_player.set_initialized()
-        sonos_airplay.set_initialized()
-
-        group_player.update_state(signal_event=False)
-        sonos_airplay.update_state(signal_event=False)
-        sonos_player.update_state(signal_event=False)
-
-        assert sonos_player.state.active_group == "group_1"
-        assert sonos_airplay.state.active_group is None
-
-
-class TestFinalSyncedToWithNativeProtocolParent:
-    """Tests for __final_synced_to when sync parent is a native protocol player."""
-
-    def test_synced_to_native_airplay_player(self, mock_mass: MagicMock) -> None:
-        """
-        Test that synced_to correctly shows native AirPlay player as parent.
-
-        When a Sonos player's AirPlay protocol player is synced to a native AirPlay
-        player (Apple TV), the Sonos's final synced_to should show the Apple TV.
-        """
-        controller = PlayerController(mock_mass)
-
-        airplay_provider = MockProvider("airplay", instance_id="airplay", mass=mock_mass)
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-
-        # Apple TV: native AirPlay PLAYER (the group leader)
-        apple_tv = MockPlayer(airplay_provider, "apple_tv_1", "Apple TV")
-        apple_tv._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        apple_tv._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        apple_tv._attr_group_members = ["apple_tv_1", "airplay_sonos"]
-        apple_tv._cache.clear()
-
-        # Sonos visible player
-        sonos_player = MockPlayer(sonos_provider, "sonos_1", "Sonos")
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._cache.clear()
-
-        # AirPlay protocol player for Sonos - synced to Apple TV
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Sonos (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        # Set group_members with Apple TV first to indicate synced_to Apple TV
-        sonos_airplay._attr_group_members = ["apple_tv_1", "airplay_sonos"]
-        sonos_airplay._cache.clear()
-        sonos_airplay.set_protocol_parent_id("sonos_1")
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "apple_tv_1": apple_tv,
-            "sonos_1": sonos_player,
-            "airplay_sonos": sonos_airplay,
-        }
-
-        apple_tv.set_initialized()
-        sonos_player.set_initialized()
-        sonos_airplay.set_initialized()
-
-        apple_tv.update_state(signal_event=False)
-        sonos_airplay.update_state(signal_event=False)
-        sonos_player.update_state(signal_event=False)
-
-        # Sonos's final synced_to should be Apple TV (visible player)
-        assert sonos_player.state.synced_to == "apple_tv_1"
-
-
-class TestUngroupTranslation:
-    """Tests for translation when ungrouping from native protocol players."""
-
-    def test_ungroup_translates_visible_to_protocol_id(self, mock_mass: MagicMock) -> None:
-        """
-        Test that ungrouping correctly translates visible ID to protocol ID.
-
-        When ungrouping Sonos from Apple TV, the visible Sonos ID should be
-        translated to its AirPlay protocol player ID for the removal.
-        """
-        controller = PlayerController(mock_mass)
-
-        airplay_provider = MockProvider("airplay", instance_id="airplay", mass=mock_mass)
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-
-        # Apple TV with Sonos's AirPlay protocol player in group_members
-        apple_tv = MockPlayer(airplay_provider, "apple_tv_1", "Apple TV")
-        apple_tv._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        apple_tv._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        apple_tv._attr_group_members = ["apple_tv_1", "airplay_sonos"]
-        apple_tv._cache.clear()
-
-        # Sonos visible player
-        sonos_player = MockPlayer(sonos_provider, "sonos_1", "Sonos")
-        sonos_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        sonos_player._cache.clear()
-
-        # AirPlay protocol player for Sonos
-        sonos_airplay = MockPlayer(
-            airplay_provider,
-            "airplay_sonos",
-            "Sonos (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sonos_airplay._cache.clear()
-        sonos_airplay.set_protocol_parent_id("sonos_1")
-
-        sonos_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_sonos",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "apple_tv_1": apple_tv,
-            "sonos_1": sonos_player,
-            "airplay_sonos": sonos_airplay,
-        }
-
-        sonos_airplay.update_state(signal_event=False)
-        sonos_player.update_state(signal_event=False)
-        apple_tv.update_state(signal_event=False)
-
-        # Translate members for removal - visible ID should become protocol ID
-        _protocol_members, native_members = controller._translate_members_to_remove_for_protocols(
-            parent_player=apple_tv,
-            player_ids=["sonos_1"],  # Visible player ID
-            parent_protocol_player=None,
-            parent_protocol_domain=None,
-        )
-
-        # Should translate to the protocol player ID for native removal
-        assert "airplay_sonos" in native_members
-        assert "sonos_1" not in native_members
-
-
-class TestNativeProtocolDomainPlayerGrouping:
-    """
-    Tests for grouping with native protocol-domain players.
-
-    This tests the scenario where a player's native provider domain IS the protocol
-    domain (e.g., a sendspin web player with PlayerType.PLAYER and provider.domain="sendspin"),
-    rather than having the protocol as a linked protocol player.
-    """
-
-    def test_native_protocol_player_groups_via_active_protocol(self, mock_mass: MagicMock) -> None:
-        """
-        Test grouping a native protocol player via the parent's active protocol.
-
-        Scenario: Kantoor (has sendspin linked protocol, active) groups with
-        Web player (native sendspin PlayerType.PLAYER).
-        This should use Priority 2 (parent's active protocol).
-        """
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-        sendspin_provider = MockProvider("sendspin", instance_id="sendspin", mass=mock_mass)
-
-        # Kantoor: native Sonos player with sendspin as linked protocol
-        kantoor = MockPlayer(sonos_provider, "sonos_kantoor", "Kantoor")
-        kantoor._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        kantoor._cache.clear()
-
-        # Sendspin protocol player linked to Kantoor
-        sendspin_kantoor = MockPlayer(
-            sendspin_provider,
-            "sendspin_kantoor",
-            "Kantoor (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sendspin_kantoor._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sendspin_kantoor._attr_can_group_with = {"sendspin"}
-        sendspin_kantoor._cache.clear()
-        sendspin_kantoor.set_protocol_parent_id("sonos_kantoor")
-
-        # Web player: native sendspin player (PlayerType.PLAYER, standalone)
-        web_player = MockPlayer(sendspin_provider, "sendspin_web", "Web (Chrome on Mac)")
-        web_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        web_player._cache.clear()
-
-        # Link sendspin protocol to Kantoor
-        kantoor.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="sendspin_kantoor",
-                    name="Sendspin",
-                    protocol_domain="sendspin",
-                    priority=40,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "sonos_kantoor": kantoor,
-            "sendspin_kantoor": sendspin_kantoor,
-            "sendspin_web": web_player,
-        }
-
-        # Update states
-        sendspin_kantoor.update_state(signal_event=False)
-        kantoor.update_state(signal_event=False)
-        web_player.update_state(signal_event=False)
-
-        # Group Web player with Kantoor, with sendspin as active protocol
-        protocol_members, native_members, protocol_player, _ = (
-            controller._translate_members_for_protocols(
-                parent_player=kantoor,
-                player_ids=["sendspin_web"],
-                parent_protocol_player=sendspin_kantoor,
-                parent_protocol_domain="sendspin",
-            )
-        )
-
-        # Web player's own player_id should be in protocol_members
-        assert len(protocol_members) == 1
-        assert "sendspin_web" in protocol_members
-        assert len(native_members) == 0
-        assert protocol_player == sendspin_kantoor
-
-    def test_native_protocol_player_groups_via_common_protocol(self, mock_mass: MagicMock) -> None:
-        """
-        Test grouping a native protocol player via common protocol search (Priority 4).
-
-        Same scenario but without a pre-set active protocol — the common protocol
-        search should find sendspin as the shared protocol.
-        """
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-        sendspin_provider = MockProvider("sendspin", instance_id="sendspin", mass=mock_mass)
-
-        # Kantoor: native Sonos player with sendspin as linked protocol
-        kantoor = MockPlayer(sonos_provider, "sonos_kantoor", "Kantoor")
-        kantoor._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        kantoor._cache.clear()
-
-        # Sendspin protocol player linked to Kantoor
-        sendspin_kantoor = MockPlayer(
-            sendspin_provider,
-            "sendspin_kantoor",
-            "Kantoor (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sendspin_kantoor._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sendspin_kantoor._attr_can_group_with = {"sendspin"}
-        sendspin_kantoor._cache.clear()
-        sendspin_kantoor.set_protocol_parent_id("sonos_kantoor")
-
-        # Web player: native sendspin player (PlayerType.PLAYER, standalone)
-        web_player = MockPlayer(sendspin_provider, "sendspin_web", "Web (Chrome on Mac)")
-        web_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        web_player._cache.clear()
-
-        # Link sendspin protocol to Kantoor
-        kantoor.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="sendspin_kantoor",
-                    name="Sendspin",
-                    protocol_domain="sendspin",
-                    priority=40,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "sonos_kantoor": kantoor,
-            "sendspin_kantoor": sendspin_kantoor,
-            "sendspin_web": web_player,
-        }
-
-        # Update states
-        sendspin_kantoor.update_state(signal_event=False)
-        kantoor.update_state(signal_event=False)
-        web_player.update_state(signal_event=False)
-
-        # Group Web player with Kantoor, without pre-set active protocol
-        protocol_members, native_members, protocol_player, protocol_domain = (
-            controller._translate_members_for_protocols(
-                parent_player=kantoor,
-                player_ids=["sendspin_web"],
-                parent_protocol_player=None,
-                parent_protocol_domain=None,
-            )
-        )
-
-        # Should find common sendspin protocol via Priority 4
-        assert len(protocol_members) == 1
-        assert "sendspin_web" in protocol_members
-        assert len(native_members) == 0
-        assert protocol_domain == "sendspin"
-        assert protocol_player == sendspin_kantoor
-
-    def test_ungroup_native_protocol_player(self, mock_mass: MagicMock) -> None:
-        """
-        Test ungrouping a native protocol player from a protocol-linked parent.
-
-        When ungrouping a native sendspin web player from Kantoor's sendspin group,
-        the web player's own player_id should be used for removal.
-        """
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-        sendspin_provider = MockProvider("sendspin", instance_id="sendspin", mass=mock_mass)
-
-        # Kantoor with sendspin linked protocol
-        kantoor = MockPlayer(sonos_provider, "sonos_kantoor", "Kantoor")
-        kantoor._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        kantoor._cache.clear()
-
-        # Sendspin protocol player linked to Kantoor, with web player in group
-        sendspin_kantoor = MockPlayer(
-            sendspin_provider,
-            "sendspin_kantoor",
-            "Kantoor (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sendspin_kantoor._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sendspin_kantoor._attr_group_members = ["sendspin_kantoor", "sendspin_web"]
-        sendspin_kantoor._cache.clear()
-        sendspin_kantoor.set_protocol_parent_id("sonos_kantoor")
-
-        # Web player: native sendspin player
-        web_player = MockPlayer(sendspin_provider, "sendspin_web", "Web (Chrome on Mac)")
-        web_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        web_player._cache.clear()
-
-        kantoor.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="sendspin_kantoor",
-                    name="Sendspin",
-                    protocol_domain="sendspin",
-                    priority=40,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "sonos_kantoor": kantoor,
-            "sendspin_kantoor": sendspin_kantoor,
-            "sendspin_web": web_player,
-        }
-
-        sendspin_kantoor.update_state(signal_event=False)
-        kantoor.update_state(signal_event=False)
-        web_player.update_state(signal_event=False)
-
-        # Translate removal — web player's own player_id should be used
-        protocol_members, native_members = controller._translate_members_to_remove_for_protocols(
-            parent_player=kantoor,
-            player_ids=["sendspin_web"],
-            parent_protocol_player=sendspin_kantoor,
-            parent_protocol_domain="sendspin",
-        )
-
-        # Web player's player_id should be in protocol removal list
-        assert "sendspin_web" in protocol_members
-        assert len(native_members) == 0
-
-    def test_filter_protocol_members_accepts_native_protocol_player(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Test that _filter_protocol_members accepts native protocol-domain players.
-
-        A PlayerType.PLAYER with matching provider domain should pass through the
-        filter, not just PlayerType.PROTOCOL players.
-        """
-        controller = PlayerController(mock_mass)
-
-        sendspin_provider = MockProvider("sendspin", instance_id="sendspin", mass=mock_mass)
-
-        # Protocol player (the parent's linked sendspin)
-        sendspin_parent = MockPlayer(
-            sendspin_provider,
-            "sendspin_parent",
-            "Parent (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sendspin_parent._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sendspin_parent._cache.clear()
-
-        # Native sendspin web player (PlayerType.PLAYER)
-        web_player = MockPlayer(sendspin_provider, "sendspin_web", "Web (Chrome on Mac)")
-        web_player._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        web_player._cache.clear()
-
-        # Another protocol type sendspin player
-        sendspin_other = MockPlayer(
-            sendspin_provider,
-            "sendspin_other",
-            "Other (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sendspin_other._cache.clear()
-
-        mock_mass.players = controller
-        controller._players = {
-            "sendspin_parent": sendspin_parent,
-            "sendspin_web": web_player,
-            "sendspin_other": sendspin_other,
-        }
-
-        sendspin_parent.update_state(signal_event=False)
-        web_player.update_state(signal_event=False)
-        sendspin_other.update_state(signal_event=False)
-
-        # Both native and protocol players should pass through the filter
-        filtered = controller._filter_protocol_members(
-            ["sendspin_web", "sendspin_other"],
-            sendspin_parent,
-        )
-
-        assert "sendspin_web" in filtered
-        assert "sendspin_other" in filtered
-        assert len(filtered) == 2
-
-    def test_sendspin_visualizer_groups_via_common_protocol(self, mock_mass: MagicMock) -> None:
-        """
-        Test grouping a sendspin visualizer (e.g. Hue light) with a sendspin-bridged parent.
-
-        Visualizer players have no PLAY_MEDIA so they are not native players, but the
-        Sendspin provider advertises a self-referential sendspin output protocol on them
-        (is_native=True) so the common-protocol search (Priority 4) can match them against
-        any parent that has a sendspin bridge linked.
-        """
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos", instance_id="sonos", mass=mock_mass)
-        sendspin_provider = MockProvider("sendspin", instance_id="sendspin", mass=mock_mass)
-
-        # Mancave: native Sonos parent with sendspin bridge linked
-        mancave = MockPlayer(sonos_provider, "sonos_mancave", "Mancave")
-        mancave._attr_supported_features.add(PlayerFeature.PLAY_MEDIA)
-        mancave._cache.clear()
-
-        # Sendspin bridge protocol player linked to Mancave
-        sendspin_bridge = MockPlayer(
-            sendspin_provider,
-            "spb_mancave",
-            "Mancave (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-        )
-        sendspin_bridge._attr_supported_features.add(PlayerFeature.SET_MEMBERS)
-        sendspin_bridge._attr_can_group_with = {"sendspin"}
-        sendspin_bridge._cache.clear()
-        sendspin_bridge.set_protocol_parent_id("sonos_mancave")
-
-        # Hue visualizer: sendspin provider, no PLAY_MEDIA, has SET_MEMBERS, type LIGHT
-        hue_light = MockPlayer(
-            sendspin_provider,
-            "hue-mancave",
-            "Hue: Mancave",
-            player_type=PlayerType.LIGHT,
-        )
-        hue_light._attr_supported_features = {PlayerFeature.SET_MEMBERS}
-        hue_light._cache.clear()
-
-        mancave.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="spb_mancave",
-                    name="Sendspin",
-                    protocol_domain="sendspin",
-                    priority=40,
-                    available=True,
-                )
-            ]
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "sonos_mancave": mancave,
-            "spb_mancave": sendspin_bridge,
-            "hue-mancave": hue_light,
-        }
-
-        sendspin_bridge.update_state(signal_event=False)
-        mancave.update_state(signal_event=False)
-        hue_light.update_state(signal_event=False)
-
-        protocol_members, native_members, protocol_player, protocol_domain = (
-            controller._translate_members_for_protocols(
-                parent_player=mancave,
-                player_ids=["hue-mancave"],
-                parent_protocol_player=None,
-                parent_protocol_domain=None,
-            )
-        )
-
-        # Priority 4 should match sendspin↔sendspin and route via the bridge,
-        # using the visualizer's player_id directly (is_native=True).
-        assert protocol_members == ["hue-mancave"]
-        assert native_members == []
-        assert protocol_domain == "sendspin"
-        assert protocol_player == sendspin_bridge
+    assert controller._identity_of(protocol) == DeviceIdentity(
+        identifiers=frozenset(identifiers.items()),
+        domains=frozenset({domain}),
+        native=native,
+    )
 
 
 class TestEnrichPlayerIdentifiers:
     """Tests for MAC address enrichment via ARP lookup."""
 
-    @pytest.mark.asyncio
-    async def test_no_ip_skips_enrichment(self, mock_mass: MagicMock) -> None:
-        """Test that enrichment is skipped when no IP address is available."""
-        provider = MockProvider("sendspin", mass=mock_mass)
-        # Sendspin bridge player has MAC but no IP
-        player = MockPlayer(
-            provider,
-            "spb_62e5974593d3",
-            "Apple TV (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3"},
+    @staticmethod
+    def _protocol(domain: str, identifiers: dict[IdentifierType, str]) -> MockProtocol:
+        """Return a protocol of the given domain that reports the given identifiers."""
+        _, mass = _server()
+        return MockProtocol(
+            MockProvider(domain, mass=mass), f"{domain}_1", "Device", identifiers=identifiers
         )
 
-        await enrich_device_mac_address(player.device_info)
+    async def test_no_ip_skips_enrichment(self) -> None:
+        """Test that enrichment is skipped when no IP address is available."""
+        # Sendspin bridge with a MAC but no IP
+        protocol = self._protocol("sendspin", {IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3"})
+
+        await enrich_device_mac_address(protocol.device_info)
 
         # MAC should remain unchanged (no IP = no ARP lookup)
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "62:E5:97:45:93:D3"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "62:E5:97:45:93:D3"
 
-    @pytest.mark.asyncio
-    async def test_valid_hardware_mac_skips_enrichment(self, mock_mass: MagicMock) -> None:
+    async def test_valid_hardware_mac_skips_enrichment(self) -> None:
         """Test that a valid, non-locally-administered MAC skips enrichment."""
-        provider = MockProvider("sonos", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "sonos_123",
-            "Sonos Speaker",
-            player_type=PlayerType.PLAYER,
-            identifiers={
+        protocol = self._protocol(
+            "sonos",
+            {
                 IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0",
                 IdentifierType.IP_ADDRESS: "192.168.1.100",
             },
         )
 
-        await enrich_device_mac_address(player.device_info)
+        await enrich_device_mac_address(protocol.device_info)
 
         # MAC should remain unchanged (valid hardware MAC, not locally administered)
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
 
-    @pytest.mark.asyncio
-    async def test_locally_administered_bit_difference_replaces_mac(
-        self, mock_mass: MagicMock
-    ) -> None:
+    async def test_locally_administered_bit_difference_replaces_mac(self) -> None:
         """
         Test that ARP MAC replaces reported MAC when only the locally-administered bit differs.
 
         Example: AirPlay reports 56:78:C9:E6:0D:A0, ARP resolves 54:78:C9:E6:0D:A0.
         These differ only in bit 1 of the first octet (locally-administered bit).
         """
-        provider = MockProvider("airplay", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "ap_5678c9e60da0",
-            "WiiM Pro (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
+        protocol = self._protocol(
+            "airplay",
+            {
                 IdentifierType.MAC_ADDRESS: "56:78:C9:E6:0D:A0",
                 IdentifierType.IP_ADDRESS: "192.168.1.50",
             },
@@ -3541,13 +157,12 @@ class TestEnrichPlayerIdentifiers:
             new_callable=AsyncMock,
             return_value="54:78:C9:E6:0D:A0",
         ):
-            await enrich_device_mac_address(player.device_info)
+            await enrich_device_mac_address(protocol.device_info)
 
         # MAC should be replaced with the ARP-resolved hardware MAC
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
 
-    @pytest.mark.asyncio
-    async def test_completely_different_mac_replaced_by_arp(self, mock_mass: MagicMock) -> None:
+    async def test_completely_different_mac_replaced_by_arp(self) -> None:
         """
         Test that ARP result always replaces a locally-administered MAC.
 
@@ -3556,13 +171,9 @@ class TestEnrichPlayerIdentifiers:
         because it's the hardware truth that reliably unifies protocols.
         Sendspin bridges match via AIRPLAY_ID/CAST_UUID, not MAC.
         """
-        provider = MockProvider("airplay", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "ap62e5974593d3",
-            "Apple TV (AirPlay)",
-            player_type=PlayerType.PLAYER,
-            identifiers={
+        protocol = self._protocol(
+            "airplay",
+            {
                 IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3",
                 IdentifierType.IP_ADDRESS: "192.168.1.200",
             },
@@ -3573,43 +184,30 @@ class TestEnrichPlayerIdentifiers:
             new_callable=AsyncMock,
             return_value="C0:95:6D:51:34:E0",
         ):
-            await enrich_device_mac_address(player.device_info)
+            await enrich_device_mac_address(protocol.device_info)
 
         # MAC should be replaced with ARP result (hardware truth)
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "C0:95:6D:51:34:E0"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "C0:95:6D:51:34:E0"
 
-    @pytest.mark.asyncio
-    async def test_no_reported_mac_uses_arp_result(self, mock_mass: MagicMock) -> None:
+    async def test_no_reported_mac_uses_arp_result(self) -> None:
         """Test that ARP MAC is used when no MAC was reported at all."""
-        provider = MockProvider("chromecast", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "cc_123",
-            "Chromecast",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.IP_ADDRESS: "192.168.1.75"},
-        )
+        protocol = self._protocol("chromecast", {IdentifierType.IP_ADDRESS: "192.168.1.75"})
 
         with patch(
             "music_assistant.helpers.util.resolve_real_mac_address",
             new_callable=AsyncMock,
             return_value="AA:BB:CC:DD:EE:FF",
         ):
-            await enrich_device_mac_address(player.device_info)
+            await enrich_device_mac_address(protocol.device_info)
 
         # MAC should be set from ARP since there was none before
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "AA:BB:CC:DD:EE:FF"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "AA:BB:CC:DD:EE:FF"
 
-    @pytest.mark.asyncio
-    async def test_invalid_mac_replaced_by_arp(self, mock_mass: MagicMock) -> None:
+    async def test_invalid_mac_replaced_by_arp(self) -> None:
         """Test that an invalid MAC (00:00:00:00:00:00) is replaced by ARP result."""
-        provider = MockProvider("dlna", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "dlna_123",
-            "DLNA Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
+        protocol = self._protocol(
+            "dlna",
+            {
                 IdentifierType.MAC_ADDRESS: "00:00:00:00:00:00",
                 IdentifierType.IP_ADDRESS: "192.168.1.60",
             },
@@ -3620,21 +218,16 @@ class TestEnrichPlayerIdentifiers:
             new_callable=AsyncMock,
             return_value="11:22:33:44:55:66",
         ):
-            await enrich_device_mac_address(player.device_info)
+            await enrich_device_mac_address(protocol.device_info)
 
         # Invalid MAC should be replaced
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "11:22:33:44:55:66"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "11:22:33:44:55:66"
 
-    @pytest.mark.asyncio
-    async def test_arp_returns_none_no_change(self, mock_mass: MagicMock) -> None:
+    async def test_arp_returns_none_no_change(self) -> None:
         """Test that MAC is unchanged when ARP lookup returns None."""
-        provider = MockProvider("airplay", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "ap_123",
-            "AirPlay Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
+        protocol = self._protocol(
+            "airplay",
+            {
                 IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3",
                 IdentifierType.IP_ADDRESS: "192.168.1.100",
             },
@@ -3645,407 +238,25 @@ class TestEnrichPlayerIdentifiers:
             new_callable=AsyncMock,
             return_value=None,
         ):
-            await enrich_device_mac_address(player.device_info)
+            await enrich_device_mac_address(protocol.device_info)
 
         # MAC should remain unchanged
-        assert player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "62:E5:97:45:93:D3"
+        assert protocol.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "62:E5:97:45:93:D3"
 
-    @pytest.mark.asyncio
-    async def test_ipv6_mapped_ipv4_normalized(self, mock_mass: MagicMock) -> None:
+    async def test_ipv6_mapped_ipv4_normalized(self) -> None:
         """Test that IPv6-mapped IPv4 addresses are normalized."""
-        provider = MockProvider("airplay", mass=mock_mass)
-        player = MockPlayer(
-            provider,
-            "ap_123",
-            "AirPlay Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
+        protocol = self._protocol(
+            "airplay",
+            {
                 IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0",
                 IdentifierType.IP_ADDRESS: "::ffff:192.168.1.100",
             },
         )
 
-        await enrich_device_mac_address(player.device_info)
+        await enrich_device_mac_address(protocol.device_info)
 
         # IP should be normalized to IPv4
-        assert player.device_info.identifiers[IdentifierType.IP_ADDRESS] == "192.168.1.100"
-
-
-def _create_universal_player(
-    mock_mass: MagicMock,
-    player_id: str,
-    name: str,
-    protocol_player_ids: list[str],
-    identifiers: dict[IdentifierType, str] | None = None,
-) -> UniversalPlayer:
-    """Create a UniversalPlayer for testing."""
-    universal_provider = create_mock_universal_provider(mock_mass)
-    # Set up config so provider.instance_id works
-    provider_config = MagicMock()
-    provider_config.instance_id = "universal_player"
-    provider_config.name = None
-    universal_provider.config = provider_config
-    mock_mass.config.get_base_player_config.return_value = create_mock_config(name)
-
-    device_info = DeviceInfo(
-        model="Universal Player",
-        manufacturer="Music Assistant",
-    )
-    if identifiers:
-        for conn_type, value in identifiers.items():
-            device_info.add_identifier(conn_type, value)
-
-    player = UniversalPlayer(
-        provider=universal_provider,
-        player_id=player_id,
-        name=name,
-        device_info=device_info,
-        protocol_player_ids=protocol_player_ids,
-    )
-    player._attr_available = True
-    player._cache.clear()
-    player.set_initialized()
-    return player
-
-
-class TestProtocolToUniversalIdentifierFallback:
-    """
-    Tests for Fix 1: identifier-based fallback matching for Universal Players.
-
-    When a new protocol player (like Sendspin bridge) registers and its ID isn't
-    in the Universal Player's stored _protocol_player_ids list, the system should
-    fall back to identifier matching (MAC address) to find the correct parent.
-    """
-
-    def test_new_protocol_matches_universal_by_mac(self, mock_mass: MagicMock) -> None:
-        """Test that a new protocol player matches a Universal Player by MAC address."""
-        controller = PlayerController(mock_mass)
-
-        # No cached parent_id for the sendspin player
-        def mock_config_get(_key: str, default: str | None = None) -> str | None:
-            return default
-
-        mock_mass.config.get.side_effect = mock_config_get
-
-        # Create existing universal player with known MAC (from AirPlay)
-        universal = _create_universal_player(
-            mock_mass,
-            "up_62e5974593d3",
-            "Apple TV",
-            protocol_player_ids=["ap62e5974593d3"],
-            identifiers={IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3"},
-        )
-
-        # Create AirPlay protocol player (already linked)
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        airplay_player = MockPlayer(
-            airplay_provider,
-            "ap62e5974593d3",
-            "Apple TV (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3"},
-        )
-        airplay_player.set_protocol_parent_id("up_62e5974593d3")
-
-        # Create NEW Sendspin bridge player with same MAC (not yet in _protocol_player_ids)
-        sendspin_provider = MockProvider("sendspin", mass=mock_mass)
-        sendspin_player = MockPlayer(
-            sendspin_provider,
-            "spb_62e5974593d3",
-            "Apple TV (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3"},
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "up_62e5974593d3": universal,
-            "ap62e5974593d3": airplay_player,
-            "spb_62e5974593d3": sendspin_player,
-        }
-
-        # Initialize players so all_players() returns them
-        airplay_player.set_initialized()
-        sendspin_player.set_initialized()
-
-        # Try to link Sendspin player
-        controller._try_link_protocol_to_native(sendspin_player)
-
-        # Should be linked to the universal player via identifier matching
-        assert sendspin_player.protocol_parent_id == "up_62e5974593d3"
-
-        # Should be added to universal player's protocol list
-        assert "spb_62e5974593d3" in universal._protocol_player_ids
-
-        # Should have a linked output protocol
-        assert any(
-            link.output_protocol_id == "spb_62e5974593d3"
-            for link in universal.linked_output_protocols
-        )
-
-    def test_new_protocol_no_match_skips_universal(self, mock_mass: MagicMock) -> None:
-        """Test that a protocol player with different MAC doesn't match the wrong Universal."""
-        controller = PlayerController(mock_mass)
-
-        # No cached parent_id
-        def mock_config_get(_key: str, default: str | None = None) -> str | None:
-            return default
-
-        mock_mass.config.get.side_effect = mock_config_get
-
-        # Create universal player for Device A
-        universal = _create_universal_player(
-            mock_mass,
-            "up_aabbccddeeff",
-            "Device A",
-            protocol_player_ids=["ap_aabbccddeeff"],
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        # Create protocol player for a completely different device
-        sendspin_provider = MockProvider("sendspin", mass=mock_mass)
-        sendspin_player = MockPlayer(
-            sendspin_provider,
-            "spb_112233445566",
-            "Device B (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "11:22:33:44:55:66"},
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "up_aabbccddeeff": universal,
-            "spb_112233445566": sendspin_player,
-        }
-
-        sendspin_player.set_initialized()
-
-        controller._try_link_protocol_to_native(sendspin_player)
-
-        # Should NOT be linked to the wrong universal player
-        assert sendspin_player.protocol_parent_id != "up_aabbccddeeff"
-
-    def test_known_protocol_id_still_works(self, mock_mass: MagicMock) -> None:
-        """Test that the existing path (player_id in _protocol_player_ids) still works."""
-        controller = PlayerController(mock_mass)
-
-        # No cached parent_id
-        def mock_config_get(_key: str, default: str | None = None) -> str | None:
-            return default
-
-        mock_mass.config.get.side_effect = mock_config_get
-
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        airplay_player = MockPlayer(
-            airplay_provider,
-            "ap_aabbccddeeff",
-            "AirPlay Device",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        # Universal player already has this player_id in its list
-        universal = _create_universal_player(
-            mock_mass,
-            "up_aabbccddeeff",
-            "Device",
-            protocol_player_ids=["ap_aabbccddeeff"],
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "up_aabbccddeeff": universal,
-            "ap_aabbccddeeff": airplay_player,
-        }
-
-        airplay_player.set_initialized()
-
-        controller._try_link_protocol_to_native(airplay_player)
-
-        # Should be linked via the existing stored ID path
-        assert airplay_player.protocol_parent_id == "up_aabbccddeeff"
-
-
-class TestCachedParentIdentifierCopying:
-    """
-    Tests for Fix 2: identifier copying when restoring cached parent links.
-
-    When a protocol player reconnects and links to a Universal Player via the
-    cached_parent_id fast path, identifiers must be copied to the Universal Player.
-    Restored Universal Players start with empty identifiers, so without this copy,
-    subsequent protocol players (like Sendspin bridges) cannot match by identifiers.
-    """
-
-    def test_identifiers_copied_on_cached_parent_restore(self, mock_mass: MagicMock) -> None:
-        """Test that identifiers are copied from protocol player to Universal Player on restore."""
-        controller = PlayerController(mock_mass)
-
-        # Mock config to return cached parent_id
-        def mock_config_get(key: str, default: str | None = None) -> str | None:
-            if "protocol_parent_id" in str(key):
-                return "up_62e5974593d3"
-            return default
-
-        mock_mass.config.get.side_effect = mock_config_get
-
-        # Create restored universal player with EMPTY identifiers (simulates restart)
-        universal = _create_universal_player(
-            mock_mass,
-            "up_62e5974593d3",
-            "Apple TV",
-            protocol_player_ids=["ap62e5974593d3"],
-            # No identifiers - simulates restored state
-        )
-
-        # Create AirPlay protocol player reconnecting with its identifiers
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        airplay_player = MockPlayer(
-            airplay_provider,
-            "ap62e5974593d3",
-            "Apple TV (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3",
-                IdentifierType.IP_ADDRESS: "192.168.1.200",
-            },
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "up_62e5974593d3": universal,
-            "ap62e5974593d3": airplay_player,
-        }
-
-        # Link protocol player via cached parent path
-        controller._try_link_protocol_to_native(airplay_player)
-
-        # Should be linked
-        assert airplay_player.protocol_parent_id == "up_62e5974593d3"
-
-        # Universal player should now have the MAC from the protocol player
-        assert (
-            universal.device_info.identifiers.get(IdentifierType.MAC_ADDRESS) == "62:E5:97:45:93:D3"
-        )
-
-    def test_sendspin_matches_after_identifier_copy(self, mock_mass: MagicMock) -> None:
-        """
-        Test the full scenario: AirPlay restores, copies identifiers, Sendspin matches.
-
-        AirPlay restores via cache, copies identifiers to the Universal Player,
-        then the Sendspin bridge matches the Universal Player by MAC.
-        This is the end-to-end test for the combined Fix 2 + Fix 1 interaction.
-        """
-        controller = PlayerController(mock_mass)
-
-        # Step 1: Mock config - AirPlay has cached parent, Sendspin does not
-        def mock_config_get(key: str, default: str | None = None) -> str | None:
-            if "ap62e5974593d3" in str(key) and "protocol_parent_id" in str(key):
-                return "up_62e5974593d3"
-            return default
-
-        mock_mass.config.get.side_effect = mock_config_get
-
-        # Create restored universal player with empty identifiers
-        universal = _create_universal_player(
-            mock_mass,
-            "up_62e5974593d3",
-            "Apple TV",
-            protocol_player_ids=["ap62e5974593d3"],
-        )
-
-        # Create AirPlay protocol player
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        airplay_player = MockPlayer(
-            airplay_provider,
-            "ap62e5974593d3",
-            "Apple TV (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3"},
-        )
-
-        # Create Sendspin bridge player with same MAC
-        sendspin_provider = MockProvider("sendspin", mass=mock_mass)
-        sendspin_player = MockPlayer(
-            sendspin_provider,
-            "spb_62e5974593d3",
-            "Apple TV (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3"},
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "up_62e5974593d3": universal,
-            "ap62e5974593d3": airplay_player,
-            "spb_62e5974593d3": sendspin_player,
-        }
-
-        # Initialize players so all_players() returns them
-        airplay_player.set_initialized()
-        sendspin_player.set_initialized()
-
-        # Step 2: AirPlay reconnects first - links via cached parent_id
-        controller._try_link_protocol_to_native(airplay_player)
-
-        # Verify AirPlay linked and identifiers copied
-        assert airplay_player.protocol_parent_id == "up_62e5974593d3"
-        assert (
-            universal.device_info.identifiers.get(IdentifierType.MAC_ADDRESS) == "62:E5:97:45:93:D3"
-        )
-
-        # Step 3: Sendspin registers next - should match Universal Player by MAC
-        controller._try_link_protocol_to_native(sendspin_player)
-
-        # Sendspin should be linked to the SAME universal player
-        assert sendspin_player.protocol_parent_id == "up_62e5974593d3"
-        assert "spb_62e5974593d3" in universal._protocol_player_ids
-
-    def test_non_universal_parent_skips_identifier_copy(self, mock_mass: MagicMock) -> None:
-        """Test that identifier copy is only done for Universal Players, not native players."""
-        controller = PlayerController(mock_mass)
-
-        # Mock config to return cached parent_id pointing to a native player
-        def mock_config_get(key: str, default: str | None = None) -> str | None:
-            if "protocol_parent_id" in str(key):
-                return "sonos_123"
-            return default
-
-        mock_mass.config.get.side_effect = mock_config_get
-
-        # Create native Sonos player
-        sonos_provider = MockProvider("sonos", mass=mock_mass)
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_123",
-            "Sonos Speaker",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        original_mac = sonos_player.device_info.identifiers[IdentifierType.MAC_ADDRESS]
-
-        # Create DLNA protocol player with different MAC
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        dlna_player = MockPlayer(
-            dlna_provider,
-            "dlna_123",
-            "Sonos DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "11:22:33:44:55:66"},
-        )
-
-        mock_mass.players = controller
-        controller._players = {
-            "sonos_123": sonos_player,
-            "dlna_123": dlna_player,
-        }
-
-        controller._try_link_protocol_to_native(dlna_player)
-
-        # Should be linked
-        assert dlna_player.protocol_parent_id == "sonos_123"
-
-        # Native player's MAC should NOT be overwritten
-        assert sonos_player.device_info.identifiers[IdentifierType.MAC_ADDRESS] == original_mac
+        assert protocol.device_info.identifiers[IdentifierType.IP_ADDRESS] == "192.168.1.100"
 
 
 class TestEnrichAndMatchIntegration:
@@ -4056,24 +267,20 @@ class TestEnrichAndMatchIntegration:
     completely different address) works correctly with the identifier matching system.
     """
 
-    @pytest.mark.asyncio
-    async def test_apple_device_sendspin_matches_via_airplay_id(self, mock_mass: MagicMock) -> None:
+    async def test_apple_device_sendspin_matches_via_airplay_id(self) -> None:
         """
         Test the full Apple device scenario end-to-end.
 
-        1. AirPlay player registers with private MAC 62:E5:97:45:93:D3
+        1. AirPlay protocol reports private MAC 62:E5:97:45:93:D3
         2. ARP resolves to hardware MAC C0:95:6D:51:34:E0 (always used)
         3. Sendspin bridge matches via AIRPLAY_ID, not MAC
         """
-        controller = PlayerController(mock_mass)
-
-        # Create AirPlay player (Apple TV - native PLAYER type)
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        airplay_player = MockPlayer(
-            airplay_provider,
+        controller, mass = _server()
+        # Apple TV: its own protocol is AirPlay
+        airplay = MockProtocol(
+            MockProvider("airplay", mass=mass),
             "ap62e5974593d3",
             "Apple TV",
-            player_type=PlayerType.PLAYER,
             identifiers={
                 IdentifierType.MAC_ADDRESS: "62:E5:97:45:93:D3",
                 IdentifierType.AIRPLAY_ID: "62:E5:97:45:93:D3",
@@ -4087,44 +294,38 @@ class TestEnrichAndMatchIntegration:
             new_callable=AsyncMock,
             return_value="C0:95:6D:51:34:E0",
         ):
-            await enrich_device_mac_address(airplay_player.device_info)
+            await enrich_device_mac_address(airplay.device_info)
 
         # MAC replaced with ARP result
-        assert (
-            airplay_player.device_info.identifiers[IdentifierType.MAC_ADDRESS]
-            == "C0:95:6D:51:34:E0"
-        )
+        assert airplay.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "C0:95:6D:51:34:E0"
 
-        # Create Sendspin bridge player with AIRPLAY_ID (how Sendspin actually matches)
-        sendspin_provider = MockProvider("sendspin", mass=mock_mass)
-        sendspin_player = MockPlayer(
-            sendspin_provider,
+        # Sendspin bridge with AIRPLAY_ID (how Sendspin actually matches)
+        sendspin = MockProtocol(
+            MockProvider("sendspin", mass=mass),
             "spb_62e5974593d3",
             "Apple TV (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
+            ProtocolRole.AUDIO,
             identifiers={IdentifierType.AIRPLAY_ID: "62:E5:97:45:93:D3"},
         )
 
         # Identifiers match via AIRPLAY_ID
-        assert controller._identifiers_match(airplay_player, sendspin_player, "sendspin") is True
+        assert identifiers_match(
+            controller._identity_of(airplay), controller._identity_of(sendspin)
+        )
 
-    @pytest.mark.asyncio
-    async def test_wiim_device_mac_replaced_still_matches(self, mock_mass: MagicMock) -> None:
+    async def test_wiim_device_mac_replaced_still_matches(self) -> None:
         """
         Test that WiiM devices match after ARP enrichment.
 
         WiiM AirPlay reports 56:78:C9:E6:0D:A0 (locally administered), ARP resolves to
         54:78:C9:E6:0D:A0 (hardware). The MAC is always replaced with the ARP result.
         """
-        controller = PlayerController(mock_mass)
-
-        # Create AirPlay player (WiiM - PROTOCOL type)
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        airplay_player = MockPlayer(
-            airplay_provider,
+        controller, mass = _server()
+        airplay = MockProtocol(
+            MockProvider("airplay", mass=mass),
             "ap_5678c9e60da0",
             "WiiM Pro (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
+            ProtocolRole.AUDIO,
             identifiers={
                 IdentifierType.MAC_ADDRESS: "56:78:C9:E6:0D:A0",
                 IdentifierType.IP_ADDRESS: "192.168.1.50",
@@ -4137,3518 +338,932 @@ class TestEnrichAndMatchIntegration:
             new_callable=AsyncMock,
             return_value="54:78:C9:E6:0D:A0",
         ):
-            await enrich_device_mac_address(airplay_player.device_info)
+            await enrich_device_mac_address(airplay.device_info)
 
         # MAC should be replaced (only bit difference)
-        assert (
-            airplay_player.device_info.identifiers[IdentifierType.MAC_ADDRESS]
-            == "54:78:C9:E6:0D:A0"
-        )
+        assert airplay.device_info.identifiers[IdentifierType.MAC_ADDRESS] == "54:78:C9:E6:0D:A0"
 
-        # DLNA player also reports hardware MAC
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        dlna_player = MockPlayer(
-            dlna_provider,
+        # DLNA protocol also reports hardware MAC
+        dlna = MockProtocol(
+            MockProvider("dlna", mass=mass),
             "dlna_5478c9e60da0",
             "WiiM Pro (DLNA)",
-            player_type=PlayerType.PROTOCOL,
+            ProtocolRole.AUDIO,
             identifiers={IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0"},
         )
 
         # Should match by MAC
-        assert controller._identifiers_match(airplay_player, dlna_player, "dlna") is True
-
-
-class TestDuplicateProtocolPrevention:
-    """
-    Tests for preventing duplicate protocol domain linking.
-
-    When multiple instances of the same protocol (e.g., two AirPlay or ShairPort-Sync
-    instances, or multi-zone Bluesound players) run on the same host, they share the
-    same IP/MAC. These must NOT all bind to the same parent player — each should get
-    its own separate universal player.
-    """
-
-    def test_parent_has_active_protocol_from_domain_empty(self, mock_mass: MagicMock) -> None:
-        """Test helper returns False when parent has no linked protocols."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider, "sonos_1", "Sonos Speaker", player_type=PlayerType.PLAYER
-        )
-
-        assert controller._parent_has_active_protocol_from_domain(sonos_player, "airplay") is False
-
-    def test_parent_has_active_protocol_from_domain_true(self, mock_mass: MagicMock) -> None:
-        """Test helper returns True when parent has an active link from the given domain."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider, "sonos_1", "Sonos Speaker", player_type=PlayerType.PLAYER
-        )
-
-        airplay_provider = MockProvider("airplay")
-        airplay_player = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        airplay_player._attr_available = True
-        airplay_player._cache.clear()
-        airplay_player.update_state(signal_event=False)
-
-        # Register players
-        controller._players = {
-            "sonos_1": sonos_player,
-            "ap_1": airplay_player,
-        }
-        airplay_player.set_initialized()
-        sonos_player.set_initialized()
-
-        # Add a protocol link
-        controller._add_protocol_link(sonos_player, airplay_player, "airplay")
-
-        assert controller._parent_has_active_protocol_from_domain(sonos_player, "airplay") is True
-        assert controller._parent_has_active_protocol_from_domain(sonos_player, "dlna") is False
-
-    def test_parent_has_active_protocol_excludes_player_id(self, mock_mass: MagicMock) -> None:
-        """Test helper excludes the specified player_id from the check."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider, "sonos_1", "Sonos Speaker", player_type=PlayerType.PLAYER
-        )
-
-        airplay_provider = MockProvider("airplay")
-        airplay_player = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        airplay_player._attr_available = True
-        airplay_player._cache.clear()
-        airplay_player.update_state(signal_event=False)
-
-        controller._players = {
-            "sonos_1": sonos_player,
-            "ap_1": airplay_player,
-        }
-        airplay_player.set_initialized()
-        sonos_player.set_initialized()
-
-        controller._add_protocol_link(sonos_player, airplay_player, "airplay")
-
-        # Should return False when the only match is the excluded player
-        assert (
-            controller._parent_has_active_protocol_from_domain(
-                sonos_player, "airplay", exclude_player_id="ap_1"
-            )
-            is False
-        )
-
-    def test_add_protocol_link_refuses_duplicate_domain(self, mock_mass: MagicMock) -> None:
-        """Test that _add_protocol_link refuses when domain already has an active link."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider, "sonos_1", "Sonos Speaker", player_type=PlayerType.PLAYER
-        )
-
-        airplay_provider = MockProvider("airplay")
-        ap1 = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap2 = MockPlayer(
-            airplay_provider,
-            "ap_2",
-            "AirPlay 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        # Both available
-        ap1._attr_available = True
-        ap1._cache.clear()
-        ap1.update_state(signal_event=False)
-        ap2._attr_available = True
-        ap2._cache.clear()
-        ap2.update_state(signal_event=False)
-
-        controller._players = {
-            "sonos_1": sonos_player,
-            "ap_1": ap1,
-            "ap_2": ap2,
-        }
-        ap1.set_initialized()
-        ap2.set_initialized()
-        sonos_player.set_initialized()
-
-        # Link first AirPlay - should succeed
-        controller._add_protocol_link(sonos_player, ap1, "airplay")
-        assert ap1.protocol_parent_id == "sonos_1"
-        assert len(sonos_player.linked_output_protocols) == 1
-
-        # Link second AirPlay - should be refused (domain already active)
-        controller._add_protocol_link(sonos_player, ap2, "airplay")
-        assert ap2.protocol_parent_id is None
-        assert len(sonos_player.linked_output_protocols) == 1
-        assert sonos_player.linked_output_protocols[0].output_protocol_id == "ap_1"
-
-    def test_add_protocol_link_allows_different_domains(self, mock_mass: MagicMock) -> None:
-        """Test that _add_protocol_link allows links from different protocol domains."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider, "sonos_1", "Sonos Speaker", player_type=PlayerType.PLAYER
-        )
-
-        airplay_provider = MockProvider("airplay")
-        ap1 = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        dlna_provider = MockProvider("dlna")
-        dlna1 = MockPlayer(
-            dlna_provider,
-            "dlna_1",
-            "DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        ap1._attr_available = True
-        ap1._cache.clear()
-        ap1.update_state(signal_event=False)
-        dlna1._attr_available = True
-        dlna1._cache.clear()
-        dlna1.update_state(signal_event=False)
-
-        controller._players = {
-            "sonos_1": sonos_player,
-            "ap_1": ap1,
-            "dlna_1": dlna1,
-        }
-        ap1.set_initialized()
-        dlna1.set_initialized()
-        sonos_player.set_initialized()
-
-        # Link AirPlay - should succeed
-        controller._add_protocol_link(sonos_player, ap1, "airplay")
-        assert ap1.protocol_parent_id == "sonos_1"
-
-        # Link DLNA - should also succeed (different domain)
-        controller._add_protocol_link(sonos_player, dlna1, "dlna")
-        assert dlna1.protocol_parent_id == "sonos_1"
-        assert len(sonos_player.linked_output_protocols) == 2
-
-    def test_add_protocol_link_allows_replacing_removed_player(self, mock_mass: MagicMock) -> None:
-        """Test that a new link can replace a stale one after the old player is removed."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider, "sonos_1", "Sonos Speaker", player_type=PlayerType.PLAYER
-        )
-
-        airplay_provider = MockProvider("airplay")
-        ap1 = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap2 = MockPlayer(
-            airplay_provider,
-            "ap_2",
-            "AirPlay 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        ap1._attr_available = True
-        ap1._cache.clear()
-        ap1.update_state(signal_event=False)
-        ap2._attr_available = True
-        ap2._cache.clear()
-        ap2.update_state(signal_event=False)
-
-        controller._players = {
-            "sonos_1": sonos_player,
-            "ap_1": ap1,
-            "ap_2": ap2,
-        }
-        ap1.set_initialized()
-        ap2.set_initialized()
-        sonos_player.set_initialized()
-
-        # Link first AirPlay
-        controller._add_protocol_link(sonos_player, ap1, "airplay")
-        assert ap1.protocol_parent_id == "sonos_1"
-
-        # Remove first AirPlay from registry (provider cleaned up stale player)
-        del controller._players["ap_1"]
-
-        # Link second AirPlay - should succeed since first was removed
-        controller._add_protocol_link(sonos_player, ap2, "airplay")
-        assert ap2.protocol_parent_id == "sonos_1"
-
-    def test_add_protocol_link_blocks_when_existing_still_registered(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Test that a new link is blocked when the old player is still registered."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider, "sonos_1", "Sonos Speaker", player_type=PlayerType.PLAYER
-        )
-
-        snap_provider = MockProvider("snapcast")
-        snap1 = MockPlayer(
-            snap_provider,
-            "snap_1",
-            "Snapcast 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "D0:11:E5:00:67:2F"},
-        )
-        snap2 = MockPlayer(
-            snap_provider,
-            "snap_2",
-            "Snapcast 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "D0:11:E5:00:67:2F"},
-        )
-
-        # Both unavailable
-        snap1._attr_available = False
-        snap1._cache.clear()
-        snap1.update_state(signal_event=False)
-        snap2._attr_available = False
-        snap2._cache.clear()
-        snap2.update_state(signal_event=False)
-
-        controller._players = {
-            "sonos_1": sonos_player,
-            "snap_1": snap1,
-            "snap_2": snap2,
-        }
-        snap1.set_initialized()
-        snap2.set_initialized()
-        sonos_player.set_initialized()
-
-        # Link first snapcast
-        controller._add_protocol_link(sonos_player, snap1, "snapcast")
-        assert snap1.protocol_parent_id == "sonos_1"
-
-        # Try to link second snapcast - should be BLOCKED (snap1 still registered)
-        controller._add_protocol_link(sonos_player, snap2, "snapcast")
-        assert snap2.protocol_parent_id is None
-
-    def test_try_link_protocol_to_native_skips_duplicate_domain(self, mock_mass: MagicMock) -> None:
-        """Test that _try_link_protocol_to_native falls through when domain is duplicate."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_1",
-            "Sonos Speaker",
-            player_type=PlayerType.PLAYER,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        airplay_provider = MockProvider("airplay")
-        ap1 = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap2 = MockPlayer(
-            airplay_provider,
-            "ap_2",
-            "AirPlay 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        ap1._attr_available = True
-        ap1._cache.clear()
-        ap1.update_state(signal_event=False)
-        ap2._attr_available = True
-        ap2._cache.clear()
-        ap2.update_state(signal_event=False)
-
-        controller._players = {
-            "sonos_1": sonos_player,
-            "ap_1": ap1,
-            "ap_2": ap2,
-        }
-        ap1.set_initialized()
-        ap2.set_initialized()
-        sonos_player.set_initialized()
-
-        # Link first AirPlay to native player
-        controller._add_protocol_link(sonos_player, ap1, "airplay")
-        assert ap1.protocol_parent_id == "sonos_1"
-
-        # Mock _schedule_protocol_evaluation to track if it's called
-        with patch.object(controller, "_schedule_protocol_evaluation") as mock_schedule:
-            controller._try_link_protocol_to_native(ap2)
-
-        # ap2 should NOT have been linked to sonos
-        assert ap2.protocol_parent_id is None
-        # ap2 should be scheduled for delayed evaluation (which will create its own
-        # universal player)
-        mock_schedule.assert_called_once_with(ap2)
-
-    def test_try_link_protocols_to_native_skips_duplicate_domain(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Test that _try_link_protocols_to_native skips protocol players with duplicate domain."""
-        controller = PlayerController(mock_mass)
-
-        # Config.get returns {} for CONF_PLAYERS dict lookups
-        mock_mass.config.get = MagicMock(side_effect=lambda _key, default=None: default or {})
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_1",
-            "Sonos Speaker",
-            player_type=PlayerType.PLAYER,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        airplay_provider = MockProvider("airplay")
-        ap1 = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap2 = MockPlayer(
-            airplay_provider,
-            "ap_2",
-            "AirPlay 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        dlna_provider = MockProvider("dlna")
-        dlna_player = MockPlayer(
-            dlna_provider,
-            "dlna_1",
-            "DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        ap1._attr_available = True
-        ap1._cache.clear()
-        ap1.update_state(signal_event=False)
-        ap2._attr_available = True
-        ap2._cache.clear()
-        ap2.update_state(signal_event=False)
-        dlna_player._attr_available = True
-        dlna_player._cache.clear()
-        dlna_player.update_state(signal_event=False)
-
-        controller._players = {
-            "ap_1": ap1,
-            "ap_2": ap2,
-            "dlna_1": dlna_player,
-            "sonos_1": sonos_player,
-        }
-        ap1.set_initialized()
-        ap2.set_initialized()
-        dlna_player.set_initialized()
-        sonos_player.set_initialized()
-
-        # Call _try_link_protocols_to_native for the Sonos player
-        # It should link ap1 and dlna but NOT ap2 (duplicate airplay domain)
-        controller._try_link_protocols_to_native(sonos_player)
-
-        # First AirPlay should be linked
-        assert ap1.protocol_parent_id == "sonos_1"
-        # DLNA should be linked (different domain)
-        assert dlna_player.protocol_parent_id == "sonos_1"
-        # Second AirPlay should NOT be linked (duplicate domain)
-        assert ap2.protocol_parent_id is None
-        assert len(sonos_player.linked_output_protocols) == 2
-
-    def test_normal_multi_protocol_device_still_works(self, mock_mass: MagicMock) -> None:
-        """Test that a device with AirPlay+DLNA (different protocols) still links correctly."""
-        controller = PlayerController(mock_mass)
-
-        # Config.get returns {} for CONF_PLAYERS dict lookups
-        mock_mass.config.get = MagicMock(side_effect=lambda _key, default=None: default or {})
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_1",
-            "Sonos Speaker",
-            player_type=PlayerType.PLAYER,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        airplay_provider = MockProvider("airplay")
-        ap = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        dlna_provider = MockProvider("dlna")
-        dlna = MockPlayer(
-            dlna_provider,
-            "dlna_1",
-            "DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        ap._attr_available = True
-        ap._cache.clear()
-        ap.update_state(signal_event=False)
-        dlna._attr_available = True
-        dlna._cache.clear()
-        dlna.update_state(signal_event=False)
-
-        controller._players = {
-            "sonos_1": sonos_player,
-            "ap_1": ap,
-            "dlna_1": dlna,
-        }
-        ap.set_initialized()
-        dlna.set_initialized()
-        sonos_player.set_initialized()
-
-        # Link both protocols
-        controller._try_link_protocols_to_native(sonos_player)
-
-        assert ap.protocol_parent_id == "sonos_1"
-        assert dlna.protocol_parent_id == "sonos_1"
-        assert len(sonos_player.linked_output_protocols) == 2
-
-    def test_cached_parent_restore_refuses_duplicate_domain(self, mock_mass: MagicMock) -> None:
-        """Test that restoring a cached parent is refused when domain already has active link."""
-        controller = PlayerController(mock_mass)
-
-        sonos_provider = MockProvider("sonos")
-        sonos_player = MockPlayer(
-            sonos_provider,
-            "sonos_1",
-            "Sonos Speaker",
-            player_type=PlayerType.PLAYER,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        airplay_provider = MockProvider("airplay")
-        ap1 = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap2 = MockPlayer(
-            airplay_provider,
-            "ap_2",
-            "AirPlay 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        ap1._attr_available = True
-        ap1._cache.clear()
-        ap1.update_state(signal_event=False)
-        ap2._attr_available = True
-        ap2._cache.clear()
-        ap2.update_state(signal_event=False)
-
-        controller._players = {
-            "sonos_1": sonos_player,
-            "ap_1": ap1,
-            "ap_2": ap2,
-        }
-        ap1.set_initialized()
-        ap2.set_initialized()
-        sonos_player.set_initialized()
-
-        # Link first AirPlay
-        controller._add_protocol_link(sonos_player, ap1, "airplay")
-        assert ap1.protocol_parent_id == "sonos_1"
-
-        # Simulate ap2 having a cached parent from previous session
-        with (
-            patch.object(
-                controller,
-                "_get_cached_protocol_parent_id",
-                return_value="sonos_1",
-            ),
-            patch.object(controller, "_schedule_protocol_evaluation") as mock_schedule,
-        ):
-            controller._try_link_protocol_to_native(ap2)
-
-        # ap2 should NOT have been linked (domain already active on sonos_1)
-        assert ap2.protocol_parent_id is None
-        # ap2 should be scheduled for delayed evaluation
-        mock_schedule.assert_called_once_with(ap2)
-
-
-class TestUniversalPlayerMerging:
-    """Tests for merging universal players when identifiers overlap."""
-
-    def test_merge_universal_players_on_identifier_copy(self, mock_mass: MagicMock) -> None:
-        """
-        Test that two universal players merge when they share a MAC after identifier copy.
-
-        Simulates the Edifier scenario: DLNA creates a UUID-based universal player,
-        AirPlay creates a MAC-based universal player. When ARP enrichment adds the
-        real MAC to the DLNA player and it's copied to the DLNA universal player,
-        the two universal players should merge because they now share the same MAC.
-        """
-        controller = PlayerController(mock_mass)
-        up_provider = create_mock_universal_provider(mock_mass)
-
-        # Universal player 1: from DLNA (UUID-based, no MAC initially)
-        up1 = UniversalPlayer(
-            provider=up_provider,
-            player_id="upf15fff97f002",
-            name="Speaker Liv",
-            device_info=DeviceInfo(model="DLNA Speaker", manufacturer="Edifier"),
-            protocol_player_ids=["dlna_uuid_1"],
-        )
-        up1._attr_device_info.add_identifier(
-            IdentifierType.UUID, "FF97F002-783E-6505-6579-F15FFF97F002"
-        )
-        up1._cache.clear()
-        up1.update_state(signal_event=False)
-        up1.set_initialized()
-
-        # Universal player 2: from AirPlay (MAC-based)
-        up2 = UniversalPlayer(
-            provider=up_provider,
-            player_id="up50411c2f00ee",
-            name="Speaker Liv",
-            device_info=DeviceInfo(model="AirPlay Speaker", manufacturer="Edifier"),
-            protocol_player_ids=["ap_1", "spb_1"],
-        )
-        up2._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "50:41:1C:2F:00:EE")
-        up2._attr_device_info.add_identifier(IdentifierType.AIRPLAY_ID, "52:41:1C:2F:00:EE")
-        up2._cache.clear()
-        up2.update_state(signal_event=False)
-        up2.set_initialized()
-
-        # Create mock DLNA protocol player (has MAC from ARP enrichment)
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        dlna_player = MockPlayer(
-            dlna_provider,
-            "dlna_uuid_1",
-            "Speaker Liv DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.UUID: "FF97F002-783E-6505-6579-F15FFF97F002",
-                IdentifierType.MAC_ADDRESS: "50:41:1C:2F:00:EE",  # From ARP
-                IdentifierType.IP_ADDRESS: "192.168.1.80",
-            },
-        )
-        dlna_player.set_initialized()
-
-        # Create mock AirPlay protocol player
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        ap_player = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "Speaker Liv AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "50:41:1C:2F:00:EE",
-                IdentifierType.AIRPLAY_ID: "52:41:1C:2F:00:EE",
-            },
-        )
-        ap_player.set_initialized()
-
-        # Link protocols to their respective universal players
-        controller._players = {
-            "upf15fff97f002": up1,
-            "up50411c2f00ee": up2,
-            "dlna_uuid_1": dlna_player,
-            "ap_1": ap_player,
-        }
-
-        # Link DLNA to up1
-        controller._add_protocol_link(up1, dlna_player, "dlna")
-        assert dlna_player.protocol_parent_id == "upf15fff97f002"
-
-        # Link AirPlay to up2
-        controller._add_protocol_link(up2, ap_player, "airplay")
-        assert ap_player.protocol_parent_id == "up50411c2f00ee"
-
-        # Now simulate what happens when DLNA player copies identifiers to up1
-        # (this happens in _try_restore_cached_parent or _try_link_to_existing_player)
-        for conn_type, value in dlna_player.device_info.identifiers.items():
-            up1.device_info.add_identifier(conn_type, value)
-
-        # up1 now has MAC 50:41:1C:2F:00:EE which matches up2
-        assert up1.device_info.identifiers.get(IdentifierType.MAC_ADDRESS) == "50:41:1C:2F:00:EE"
-
-        # Call merge check
-        controller._check_merge_universal_players(up1)
-
-        # Both UPs have one linked protocol -> equal-count merge falls through to
-        # the deterministic tiebreaker on player_id. "up50411c2f00ee" (up2) is
-        # lex-smaller than "upf15fff97f002" (up1), so up2 absorbs up1.
-
-        # up2 (lex-smaller player_id) should have absorbed up1's DLNA link
-        protocol_domains = {link.protocol_domain for link in up2.linked_output_protocols}
-        assert "dlna" in protocol_domains
-        assert "airplay" in protocol_domains
-
-        # up1 should have no more protocol links
-        assert len(up1.linked_output_protocols) == 0
-
-        # DLNA player should now be linked to up2 (was on up1 before merge)
-        assert dlna_player.protocol_parent_id == "up50411c2f00ee"
-
-        # AirPlay player should still be linked to up2
-        assert ap_player.protocol_parent_id == "up50411c2f00ee"
-
-        # up2 should have protocol player IDs from both
-        assert "dlna_uuid_1" in up2._protocol_player_ids
-        assert "ap_1" in up2._protocol_player_ids
-
-        # Unregister should have been called for up1
-        mock_mass.create_task.assert_called()
-
-    def test_no_merge_when_identifiers_dont_match(self, mock_mass: MagicMock) -> None:
-        """Test that universal players are not merged when identifiers don't overlap."""
-        controller = PlayerController(mock_mass)
-        up_provider = create_mock_universal_provider(mock_mass)
-
-        up1 = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_1",
-            name="Speaker A",
-            device_info=DeviceInfo(model="Model A", manufacturer="Maker A"),
-            protocol_player_ids=["dlna_1"],
-        )
-        up1._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:01")
-        up1._cache.clear()
-        up1.update_state(signal_event=False)
-        up1.set_initialized()
-
-        up2 = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_2",
-            name="Speaker B",
-            device_info=DeviceInfo(model="Model B", manufacturer="Maker B"),
-            protocol_player_ids=["ap_1"],
-        )
-        up2._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:02")
-        up2._cache.clear()
-        up2.update_state(signal_event=False)
-        up2.set_initialized()
-
-        controller._players = {"up_1": up1, "up_2": up2}
-
-        # Call merge - should do nothing since MACs are different
-        controller._check_merge_universal_players(up1)
-
-        # Both players should remain untouched
-        assert "up_1" in controller._players
-        assert "up_2" in controller._players
-
-    def test_merge_keeps_player_with_more_protocols(self, mock_mass: MagicMock) -> None:
-        """Test that the universal player with more protocol links absorbs the other."""
-        controller = PlayerController(mock_mass)
-        up_provider = create_mock_universal_provider(mock_mass)
-
-        # up1 has only 1 protocol link (DLNA)
-        up1 = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_small",
-            name="Small Player",
-            device_info=DeviceInfo(model="Test", manufacturer="Test"),
-            protocol_player_ids=["dlna_1"],
-        )
-        up1._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:FF")
-        up1._cache.clear()
-        up1.update_state(signal_event=False)
-        up1.set_initialized()
-
-        # up2 has 2 protocol links (AirPlay + Sendspin)
-        up2 = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_big",
-            name="Big Player",
-            device_info=DeviceInfo(model="Test", manufacturer="Test"),
-            protocol_player_ids=["ap_1", "spb_1"],
-        )
-        up2._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:FF")
-        up2._cache.clear()
-        up2.update_state(signal_event=False)
-        up2.set_initialized()
-
-        # Create protocol players
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        dlna_player = MockPlayer(
-            dlna_provider,
-            "dlna_1",
-            "DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        dlna_player.set_initialized()
-
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        ap_player = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap_player.set_initialized()
-
-        sendspin_provider = MockProvider("sendspin", mass=mock_mass)
-        spb_player = MockPlayer(
-            sendspin_provider,
-            "spb_1",
-            "Sendspin",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        spb_player.set_initialized()
-
-        controller._players = {
-            "up_small": up1,
-            "up_big": up2,
-            "dlna_1": dlna_player,
-            "ap_1": ap_player,
-            "spb_1": spb_player,
-        }
-
-        # Link DLNA to small, AirPlay+Sendspin to big
-        controller._add_protocol_link(up1, dlna_player, "dlna")
-        controller._add_protocol_link(up2, ap_player, "airplay")
-        controller._add_protocol_link(up2, spb_player, "sendspin")
-
-        # Merge from the small player's perspective
-        controller._check_merge_universal_players(up1)
-
-        # up2 (bigger) should have absorbed up1's DLNA link
-        protocol_domains = {link.protocol_domain for link in up2.linked_output_protocols}
-        assert "airplay" in protocol_domains
-        assert "sendspin" in protocol_domains
-        assert "dlna" in protocol_domains
-
-        # DLNA player should now point to up_big
-        assert dlna_player.protocol_parent_id == "up_big"
-
-        # up1 should have no more links
-        assert len(up1.linked_output_protocols) == 0
-
-    def test_merge_deterministic_tiebreaker_on_equal_link_counts(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Test that equal-link-count merges resolve to the lex-smaller player_id."""
-        controller = PlayerController(mock_mass)
-        up_provider = create_mock_universal_provider(mock_mass)
-
-        # up_a: lex-smaller player_id, one protocol link (DLNA)
-        up_a = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_aaa",
-            name="Player A",
-            device_info=DeviceInfo(model="Test", manufacturer="Test"),
-            protocol_player_ids=["dlna_1"],
-        )
-        up_a._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:FF")
-        up_a._cache.clear()
-        up_a.update_state(signal_event=False)
-        up_a.set_initialized()
-
-        # up_b: lex-larger player_id, one protocol link (AirPlay)
-        up_b = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_bbb",
-            name="Player B",
-            device_info=DeviceInfo(model="Test", manufacturer="Test"),
-            protocol_player_ids=["ap_1"],
-        )
-        up_b._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:FF")
-        up_b._cache.clear()
-        up_b.update_state(signal_event=False)
-        up_b.set_initialized()
-
-        # Create protocol players
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        dlna_player = MockPlayer(
-            dlna_provider,
-            "dlna_1",
-            "DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        dlna_player.set_initialized()
-
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        ap_player = MockPlayer(
-            airplay_provider,
-            "ap_1",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap_player.set_initialized()
-
-        controller._players = {
-            "up_aaa": up_a,
-            "up_bbb": up_b,
-            "dlna_1": dlna_player,
-            "ap_1": ap_player,
-        }
-
-        controller._add_protocol_link(up_a, dlna_player, "dlna")
-        controller._add_protocol_link(up_b, ap_player, "airplay")
-
-        # Call merge from the lex-larger side. Under the old non-deterministic
-        # behavior the caller (up_b) would have won. With the tiebreaker the
-        # lex-smaller player_id (up_a) wins regardless of which side calls.
-        controller._check_merge_universal_players(up_b)
-
-        # up_a (lex-smaller) should have absorbed up_b's AirPlay link
-        protocol_domains = {link.protocol_domain for link in up_a.linked_output_protocols}
-        assert "dlna" in protocol_domains
-        assert "airplay" in protocol_domains
-
-        # AirPlay player should now point to up_aaa
-        assert ap_player.protocol_parent_id == "up_aaa"
-
-        # up_b should have no more links
-        assert len(up_b.linked_output_protocols) == 0
-
-    async def test_merge_preserves_moved_protocols_during_parent_cleanup(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Moved protocol ownership must survive the removed parent's permanent cleanup."""
-        controller = PlayerController(mock_mass)
-        up_provider = create_mock_universal_provider(mock_mass)
-
-        config_store: dict[str, object] = {
-            "players/up_keep": {"enabled": True},
-            "players/up_remove": {"enabled": True},
-            "players/ap_keep": {"enabled": True},
-            "players/dlna_live": {"enabled": True},
-            "players/dlna_cached": {
-                "enabled": True,
-                "provider": "dlna--test",
-                "player_type": "protocol",
-                "values": {"protocol_parent_id": "up_remove"},
-            },
-        }
-
-        def config_get(key: str, default: object = None) -> object:
-            return config_store.get(key, default)
-
-        def config_set(key: str, value: object) -> None:
-            config_store[key] = value
-
-        def config_remove(key: str) -> None:
-            config_store.pop(key, None)
-
-        scheduled_tasks: list[Awaitable[object]] = []
-
-        def capture_task(task: Awaitable[object], *_args: Any, **_kwargs: Any) -> None:
-            scheduled_tasks.append(task)
-
-        mock_mass.config.get = MagicMock(side_effect=config_get)
-        mock_mass.config.set = MagicMock(side_effect=config_set)
-        mock_mass.config.remove = MagicMock(side_effect=config_remove)
-        mock_mass.players = controller
-        mock_mass.player_queues = MagicMock()
-        mock_mass.call_later = MagicMock()
-        mock_mass.loop = MagicMock()
-        mock_mass.create_task = MagicMock(side_effect=capture_task)
-
-        keep = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_keep",
-            name="Keep",
-            device_info=DeviceInfo(model="Test", manufacturer="Test"),
-            protocol_player_ids=["ap_keep"],
-        )
-        keep._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:FF")
-        keep._cache.clear()
-        keep.update_state(signal_event=False)
-        keep.set_initialized()
-
-        remove = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_remove",
-            name="Remove",
-            device_info=DeviceInfo(model="Test", manufacturer="Test"),
-            protocol_player_ids=["dlna_live", "dlna_cached"],
-        )
-        remove._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:FF")
-        remove._cache.clear()
-        remove.update_state(signal_event=False)
-        remove.set_initialized()
-
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        ap_keep = MockPlayer(
-            airplay_provider,
-            "ap_keep",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap_keep.set_initialized()
-
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        dlna_live = MockPlayer(
-            dlna_provider,
-            "dlna_live",
-            "DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        dlna_live.set_initialized()
-
-        controller._players = {
-            "up_keep": keep,
-            "up_remove": remove,
-            "ap_keep": ap_keep,
-            "dlna_live": dlna_live,
-        }
-
-        controller._add_protocol_link(keep, ap_keep, "airplay")
-        controller._add_protocol_link(remove, dlna_live, "dlna")
-
-        with patch.object(controller, "_save_universal_player_data"):
-            controller._check_merge_universal_players(keep)
-
-        assert dlna_live.protocol_parent_id == "up_keep"
-        assert config_store["players/dlna_cached/values/protocol_parent_id"] == "up_keep"
-        unregister_tasks = [t for t in scheduled_tasks if "unregister" in repr(t)]
-        assert len(unregister_tasks) == 1
-
-        await unregister_tasks[0]
-
-        assert "up_remove" not in controller._players
-        assert dlna_live.protocol_parent_id == "up_keep"
-        assert "dlna_cached" in keep._protocol_player_ids
-        assert config_store["players/dlna_cached/values/protocol_parent_id"] == "up_keep"
-
-    def test_no_merge_same_domain_protocols_on_same_ip(self, mock_mass: MagicMock) -> None:
-        """
-        Test that UPs with same-domain protocols on the same IP are NOT merged.
-
-        Scenario: 3 squeezelite instances on the same VM (same IP, different real MACs).
-        Each gets its own universal player. The merge check must NOT merge them,
-        because merging would combine protocols from the same domain.
-
-        Reproduces: https://github.com/music-assistant/support/issues/5266
-        """
-        controller = PlayerController(mock_mass)
-        up_provider = create_mock_universal_provider(mock_mass)
-
-        # Create 3 universal players, each with one squeezelite protocol
-        squeeze_provider = MockProvider("squeezelite", mass=mock_mass)
-        ups = []
-        protocols = []
-        for i in range(1, 4):
-            mac = f"00:00:00:00:00:{i:02X}"
-            up = UniversalPlayer(
-                provider=up_provider,
-                player_id=f"up00000000000{i}",
-                name=f"Zone {i}",
-                device_info=DeviceInfo(model="Squeezelite", manufacturer="Test"),
-                protocol_player_ids=[mac],
-            )
-            up._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, mac)
-            up._attr_device_info.add_identifier(IdentifierType.IP_ADDRESS, "192.168.1.50")
-            up._cache.clear()
-            up.update_state(signal_event=False)
-            up.set_initialized()
-            ups.append(up)
-
-            proto = MockPlayer(
-                squeeze_provider,
-                mac,
-                f"squeezeplay: {mac}",
-                player_type=PlayerType.PROTOCOL,
-                identifiers={
-                    IdentifierType.MAC_ADDRESS: mac,
-                    IdentifierType.IP_ADDRESS: "192.168.1.50",
-                },
-            )
-            proto.set_initialized()
-            protocols.append(proto)
-
-        controller._players = {}
-        for up in ups:
-            controller._players[up.player_id] = up
-        for proto in protocols:
-            controller._players[proto.player_id] = proto
-
-        # Link each protocol to its UP
-        for up, proto in zip(ups, protocols, strict=True):
-            controller._add_protocol_link(up, proto, "squeezelite")
-
-        # Verify initial state: each protocol linked to its own UP
-        for up, proto in zip(ups, protocols, strict=True):
-            assert proto.protocol_parent_id == up.player_id
-
-        # Now run merge check on each UP - none should merge
-        with patch.object(controller, "_save_universal_player_data"):
-            for up in ups:
-                controller._check_merge_universal_players(up)
-
-        # All 3 UPs must still exist with their original protocol links
-        for up, proto in zip(ups, protocols, strict=True):
-            assert proto.protocol_parent_id == up.player_id, (
-                f"Protocol {proto.player_id} should still be linked to {up.player_id}, "
-                f"but is linked to {proto.protocol_parent_id}"
-            )
-            assert len(up.linked_output_protocols) == 1, (
-                f"UP {up.player_id} should have exactly 1 protocol, "
-                f"but has {len(up.linked_output_protocols)}"
-            )
-
-
-class TestUniversalPlayerReplacement:
-    """Tests for replacing a universal player with a native player."""
-
-    async def test_replace_preserves_moved_protocols_during_parent_cleanup(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Moved protocol ownership must survive the removed universal cleanup."""
-        controller = PlayerController(mock_mass)
-        up_provider = create_mock_universal_provider(mock_mass)
-
-        config_store: dict[str, object] = {
-            "players/sonos_1": {"enabled": True},
-            "players/up_old": {"enabled": True},
-            "players/ap_live": {"enabled": True},
-            "players/dlna_cached": {
-                "enabled": True,
-                "provider": "dlna--test",
-                "player_type": "protocol",
-                "values": {"protocol_parent_id": "up_old"},
-            },
-        }
-
-        def config_get(key: str, default: object = None) -> object:
-            return config_store.get(key, default)
-
-        def config_set(key: str, value: object) -> None:
-            config_store[key] = value
-
-        def config_remove(key: str) -> None:
-            config_store.pop(key, None)
-
-        scheduled_tasks: list[Awaitable[object]] = []
-
-        def capture_task(task: Awaitable[object], *_args: Any, **_kwargs: Any) -> None:
-            scheduled_tasks.append(task)
-
-        mock_mass.config.get = MagicMock(side_effect=config_get)
-        mock_mass.config.set = MagicMock(side_effect=config_set)
-        mock_mass.config.remove = MagicMock(side_effect=config_remove)
-        mock_mass.players = controller
-        mock_mass.player_queues = MagicMock()
-        mock_mass.call_later = MagicMock()
-        mock_mass.loop = MagicMock()
-        mock_mass.create_task = MagicMock(side_effect=capture_task)
-
-        universal = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_old",
-            name="Old Universal",
-            device_info=DeviceInfo(model="Test", manufacturer="Test"),
-            protocol_player_ids=["ap_live", "dlna_cached"],
-        )
-        universal._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:FF")
-        universal._cache.clear()
-        universal.update_state(signal_event=False)
-        universal.set_initialized()
-
-        native_provider = MockProvider("sonos", mass=mock_mass)
-        native = MockPlayer(
-            native_provider,
-            "sonos_1",
-            "Sonos",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        native.set_initialized()
-
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        ap_live = MockPlayer(
-            airplay_provider,
-            "ap_live",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap_live.set_initialized()
-
-        controller._players = {
-            "up_old": universal,
-            "sonos_1": native,
-            "ap_live": ap_live,
-        }
-
-        controller._add_protocol_link(universal, ap_live, "airplay")
-
-        controller._check_replace_universal_player(native)
-
-        assert ap_live.protocol_parent_id == "sonos_1"
-        linked_ids = cast("list[str]", config_store["players/sonos_1/values/linked_protocol_ids"])
-        assert set(linked_ids) == {
-            "ap_live",
-            "dlna_cached",
-        }
-        assert config_store["players/dlna_cached/values/protocol_parent_id"] == "sonos_1"
-        unregister_tasks = [t for t in scheduled_tasks if "unregister" in repr(t)]
-        assert len(unregister_tasks) == 1
-
-        await unregister_tasks[0]
-
-        assert "up_old" not in controller._players
-        assert ap_live.protocol_parent_id == "sonos_1"
-        assert config_store["players/dlna_cached/values/protocol_parent_id"] == "sonos_1"
-        linked_ids = cast("list[str]", config_store["players/sonos_1/values/linked_protocol_ids"])
-        assert set(linked_ids) == {
-            "ap_live",
-            "dlna_cached",
-        }
-
-    def test_replace_keeps_universal_when_all_links_refused(self, mock_mass: MagicMock) -> None:
-        """
-        Keep the universal player when no link could migrate.
-
-        If the native player already has an active link from the same protocol
-        domain as every protocol on the universal player, each `_add_protocol_link`
-        call refuses and leaves the protocol's parent unchanged. The universal player
-        must NOT be permanently unregistered in that case, otherwise it disappears
-        from the UI on restart.
-        """
-        controller = PlayerController(mock_mass)
-        up_provider = create_mock_universal_provider(mock_mass)
-
-        config_store: dict[str, object] = {
-            "players/cast_1": {"enabled": True},
-            "players/up_old": {"enabled": True},
-            "players/spb_old": {"enabled": True},
-            "players/spb_new": {"enabled": True},
-        }
-
-        def config_get(key: str, default: object = None) -> object:
-            return config_store.get(key, default)
-
-        def config_set(key: str, value: object) -> None:
-            config_store[key] = value
-
-        def config_remove(key: str) -> None:
-            config_store.pop(key, None)
-
-        scheduled_tasks: list[Awaitable[object]] = []
-
-        def capture_task(task: Awaitable[object], *_args: Any, **_kwargs: Any) -> None:
-            scheduled_tasks.append(task)
-
-        mock_mass.config.get = MagicMock(side_effect=config_get)
-        mock_mass.config.set = MagicMock(side_effect=config_set)
-        mock_mass.config.remove = MagicMock(side_effect=config_remove)
-        mock_mass.players = controller
-        mock_mass.player_queues = MagicMock()
-        mock_mass.call_later = MagicMock()
-        mock_mass.loop = MagicMock()
-        mock_mass.create_task = MagicMock(side_effect=capture_task)
-
-        universal = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_old",
-            name="Soundbar (Universal)",
-            device_info=DeviceInfo(model="Test", manufacturer="Test"),
-            protocol_player_ids=["spb_old"],
-        )
-        universal._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:FF")
-        universal._cache.clear()
-        universal.update_state(signal_event=False)
-        universal.set_initialized()
-
-        cast_provider = MockProvider("cast", mass=mock_mass)
-        native = MockPlayer(
-            cast_provider,
-            "cast_1",
-            "Soundbar",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        native.set_initialized()
-
-        sendspin_provider = MockProvider("sendspin", mass=mock_mass)
-        spb_old = MockPlayer(
-            sendspin_provider,
-            "spb_old",
-            "Soundbar (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        spb_old.set_initialized()
-        spb_new = MockPlayer(
-            sendspin_provider,
-            "spb_new",
-            "Soundbar (Sendspin v2)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        spb_new.set_initialized()
-
-        controller._players = {
-            "up_old": universal,
-            "cast_1": native,
-            "spb_old": spb_old,
-            "spb_new": spb_new,
-        }
-
-        controller._add_protocol_link(universal, spb_old, "sendspin")
-        controller._add_protocol_link(native, spb_new, "sendspin")
-
-        controller._check_replace_universal_player(native)
-
-        unregister_tasks = [t for t in scheduled_tasks if "unregister" in repr(t)]
-        assert unregister_tasks == []
-        assert "up_old" in controller._players
-        assert spb_old.protocol_parent_id == "up_old"
-        assert any(
-            link.output_protocol_id == "spb_old" for link in universal.linked_output_protocols
-        )
-
-    def test_replace_keeps_universal_when_some_links_refused(self, mock_mass: MagicMock) -> None:
-        """
-        Keep the universal player when only some of its links could migrate.
-
-        The native player already owns the sendspin domain, so the universal player's
-        sendspin link is refused while its airplay link migrates. The universal player
-        must be kept (holding the refused link) instead of being unregistered, which
-        would orphan the refused protocol during cleanup.
-        """
-        controller = PlayerController(mock_mass)
-        up_provider = create_mock_universal_provider(mock_mass)
-
-        config_store: dict[str, object] = {
-            "players/cast_1": {"enabled": True},
-            "players/up_old": {"enabled": True},
-            "players/spb_old": {"enabled": True},
-            "players/spb_new": {"enabled": True},
-            "players/ap_old": {"enabled": True},
-        }
-
-        def config_get(key: str, default: object = None) -> object:
-            return config_store.get(key, default)
-
-        def config_set(key: str, value: object) -> None:
-            config_store[key] = value
-
-        def config_remove(key: str) -> None:
-            config_store.pop(key, None)
-
-        scheduled_tasks: list[Awaitable[object]] = []
-
-        def capture_task(task: Awaitable[object], *_args: Any, **_kwargs: Any) -> None:
-            scheduled_tasks.append(task)
-
-        mock_mass.config.get = MagicMock(side_effect=config_get)
-        mock_mass.config.set = MagicMock(side_effect=config_set)
-        mock_mass.config.remove = MagicMock(side_effect=config_remove)
-        mock_mass.players = controller
-        mock_mass.player_queues = MagicMock()
-        mock_mass.call_later = MagicMock()
-        mock_mass.loop = MagicMock()
-        mock_mass.create_task = MagicMock(side_effect=capture_task)
-
-        universal = UniversalPlayer(
-            provider=up_provider,
-            player_id="up_old",
-            name="Soundbar (Universal)",
-            device_info=DeviceInfo(model="Test", manufacturer="Test"),
-            protocol_player_ids=["spb_old", "ap_old"],
-        )
-        universal._attr_device_info.add_identifier(IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:FF")
-        universal._cache.clear()
-        universal.update_state(signal_event=False)
-        universal.set_initialized()
-
-        cast_provider = MockProvider("cast", mass=mock_mass)
-        native = MockPlayer(
-            cast_provider,
-            "cast_1",
-            "Soundbar",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        native.set_initialized()
-
-        sendspin_provider = MockProvider("sendspin", mass=mock_mass)
-        spb_old = MockPlayer(
-            sendspin_provider,
-            "spb_old",
-            "Soundbar (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        spb_old.set_initialized()
-        spb_new = MockPlayer(
-            sendspin_provider,
-            "spb_new",
-            "Soundbar (Sendspin v2)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        spb_new.set_initialized()
-
-        airplay_provider = MockProvider("airplay", mass=mock_mass)
-        ap_old = MockPlayer(
-            airplay_provider,
-            "ap_old",
-            "Soundbar (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap_old.set_initialized()
-
-        controller._players = {
-            "up_old": universal,
-            "cast_1": native,
-            "spb_old": spb_old,
-            "spb_new": spb_new,
-            "ap_old": ap_old,
-        }
-
-        controller._add_protocol_link(universal, spb_old, "sendspin")
-        controller._add_protocol_link(universal, ap_old, "airplay")
-        controller._add_protocol_link(native, spb_new, "sendspin")
-
-        controller._check_replace_universal_player(native)
-
-        unregister_tasks = [t for t in scheduled_tasks if "unregister" in repr(t)]
-        assert unregister_tasks == []
-        assert "up_old" in controller._players
-        # The refused sendspin link stays owned by the universal player.
-        assert spb_old.protocol_parent_id == "up_old"
-        assert any(
-            link.output_protocol_id == "spb_old" for link in universal.linked_output_protocols
-        )
-        # The airplay link migrated to the native player and left the universal player.
-        assert ap_old.protocol_parent_id == "cast_1"
-        assert any(link.output_protocol_id == "ap_old" for link in native.linked_output_protocols)
-        assert all(
-            link.output_protocol_id != "ap_old" for link in universal.linked_output_protocols
-        )
-
-
-class TestEndToEndDuplicateProtocol:
-    """
-    End-to-end integration tests for duplicate protocol → separate universal player flow.
-
-    These tests exercise the full async flow through _delayed_protocol_evaluation,
-    ensure_universal_player_for_protocols, and _create_separate_universal_player,
-    verifying that a second instance of the same protocol domain on the same host
-    results in a separate universal player.
-    """
-
-    @staticmethod
-    def _setup_e2e_controller(
-        mock_mass: MagicMock,
-    ) -> tuple[PlayerController, UniversalPlayerProvider]:
-        """
-        Set up a PlayerController and UniversalPlayerProvider wired for E2E testing.
-
-        The mock_mass is configured so that:
-        - get_providers(ProviderType.PLAYER) returns the universal provider
-        - register_or_update adds the player to the controller's _players dict
-        - config.create_default_player_config does not fail
-        - config.set does not fail
-
-        :return: Tuple of (controller, universal_provider).
-        """
-        controller = PlayerController(mock_mass)
-        up_provider = create_mock_universal_provider(mock_mass)
-
-        # Wire get_providers to return our universal provider
-        mock_mass.get_providers = MagicMock(return_value=[up_provider])
-
-        # Wire register_or_update to add the player to controller._players
-        async def fake_register_or_update(player: Player) -> None:
-            controller._players[player.player_id] = player
-            player.set_initialized()
-
-        mock_mass.players = MagicMock()
-        mock_mass.players.register_or_update = AsyncMock(side_effect=fake_register_or_update)
-        mock_mass.players.get_player = lambda pid: controller._players.get(pid)
-
-        # Wire config methods
-        mock_mass.config.create_default_player_config = MagicMock()
-        mock_mass.config.set = MagicMock()
-        mock_mass.config.get_base_player_config.return_value = create_mock_config("Test")
-
-        return controller, up_provider
-
-    @pytest.mark.asyncio
-    async def test_path_a_delayed_eval_creates_separate_universal_for_duplicate(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Path A: _delayed_protocol_evaluation creates separate universal player for duplicate.
-
-        Scenario: Two AirPlay instances register on the same host.
-        1. First AirPlay links to existing universal player
-           via _add_protocol_to_existing_universal
-        2. Second AirPlay arrives at _delayed_protocol_evaluation
-        3. It finds the existing universal player but is refused (domain duplicate)
-        4. Falls through to _find_matching_protocol_players (which skips same-domain)
-        5. Creates a NEW separate universal player via _create_or_update_universal_player
-        """
-        controller, _ = self._setup_e2e_controller(mock_mass)
-
-        # Create existing universal player with AirPlay already linked
-        universal = _create_universal_player(
-            mock_mass,
-            "up_aabbccddeeff",
-            "Living Room Speaker",
-            protocol_player_ids=["ap_1"],
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        # Create first AirPlay (already linked to universal)
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        ap1 = MockPlayer(
-            ap_provider,
-            "ap_1",
-            "AirPlay Instance 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap1.set_initialized()
-        controller._add_protocol_link(universal, ap1, "airplay")
-        assert ap1.protocol_parent_id == "up_aabbccddeeff"
-
-        # Create second AirPlay (same MAC, not yet linked)
-        ap2 = MockPlayer(
-            ap_provider,
-            "ap_2",
-            "AirPlay Instance 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap2.set_initialized()
-
-        controller._players = {
-            "up_aabbccddeeff": universal,
-            "ap_1": ap1,
-            "ap_2": ap2,
-        }
-
-        # Run delayed evaluation for ap2 - full async flow
-        await controller._delayed_protocol_evaluation("ap_2")
-
-        # ap2 should NOT be linked to the existing universal player
-        assert ap2.protocol_parent_id != "up_aabbccddeeff"
-
-        # ap2 should have its own universal player (with player_id-based device key)
-        assert ap2.protocol_parent_id is not None
-        separate_up_id = ap2.protocol_parent_id
-        assert separate_up_id in controller._players
-        separate_up = controller._players[separate_up_id]
-        assert isinstance(separate_up, UniversalPlayer)
-
-        # The original universal player should still have only ap_1
-        original_ap_links = [
-            link for link in universal.linked_output_protocols if link.protocol_domain == "airplay"
-        ]
-        assert len(original_ap_links) == 1
-        assert original_ap_links[0].output_protocol_id == "ap_1"
-
-    @pytest.mark.asyncio
-    async def test_path_a_delayed_eval_joins_existing_universal_different_domain(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Path A: _delayed_protocol_evaluation correctly joins when domain is different.
-
-        Scenario: AirPlay universal player exists, DLNA arrives via delayed eval.
-        DLNA should successfully join the existing universal player (different domain).
-        """
-        controller, _ = self._setup_e2e_controller(mock_mass)
-
-        # Create existing universal player with AirPlay linked
-        universal = _create_universal_player(
-            mock_mass,
-            "up_aabbccddeeff",
-            "Living Room Speaker",
-            protocol_player_ids=["ap_1"],
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        ap1 = MockPlayer(
-            ap_provider,
-            "ap_1",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap1.set_initialized()
-        controller._add_protocol_link(universal, ap1, "airplay")
-
-        # Create DLNA player (same device, different protocol)
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        dlna1 = MockPlayer(
-            dlna_provider,
-            "dlna_1",
-            "DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        dlna1.set_initialized()
-
-        controller._players = {
-            "up_aabbccddeeff": universal,
-            "ap_1": ap1,
-            "dlna_1": dlna1,
-        }
-
-        # Run delayed evaluation for DLNA
-        await controller._delayed_protocol_evaluation("dlna_1")
-
-        # DLNA should join the existing universal player
-        assert dlna1.protocol_parent_id == "up_aabbccddeeff"
-
-        # Universal player should now have both AirPlay and DLNA
-        domains = {link.protocol_domain for link in universal.linked_output_protocols}
-        assert "airplay" in domains
-        assert "dlna" in domains
-
-    @pytest.mark.asyncio
-    async def test_path_b_ensure_universal_separates_duplicate_domain(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Path B: ensure_universal_player_for_protocols separates can_join vs rejected.
-
-        Scenario: Two AirPlay players arrive simultaneously for delayed eval.
-        Both are unlinked, both pass to _create_or_update_universal_player.
-        The first creates a universal player. The second finds the existing one
-        and is rejected (duplicate domain), getting its own separate universal player.
-        """
-        controller, _ = self._setup_e2e_controller(mock_mass)
-
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        ap1 = MockPlayer(
-            ap_provider,
-            "ap_1",
-            "AirPlay Instance 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap1.set_initialized()
-
-        ap2 = MockPlayer(
-            ap_provider,
-            "ap_2",
-            "AirPlay Instance 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap2.set_initialized()
-
-        controller._players = {
-            "ap_1": ap1,
-            "ap_2": ap2,
-        }
-
-        # First: ap1 goes through delayed evaluation, creates a universal player
-        await controller._delayed_protocol_evaluation("ap_1")
-
-        # ap1 should have a universal player parent
-        assert ap1.protocol_parent_id is not None
-        first_up_id = ap1.protocol_parent_id
-        assert first_up_id in controller._players
-
-        # Second: ap2 goes through delayed evaluation
-        # _find_matching_universal_player will find the universal player by MAC
-        # _add_protocol_to_existing_universal will refuse (duplicate domain)
-        # _find_matching_protocol_players will skip ap1 (same domain)
-        # _create_or_update_universal_player → ensure_universal_player_for_protocols
-        #   finds existing universal player, separates ap2 as rejected
-        await controller._delayed_protocol_evaluation("ap_2")
-
-        # ap2 should have its own separate universal player
-        assert ap2.protocol_parent_id is not None
-        second_up_id = ap2.protocol_parent_id
-        assert second_up_id != first_up_id
-        assert second_up_id in controller._players
-
-        # Both universal players should exist
-        first_up = controller._players[first_up_id]
-        second_up = controller._players[second_up_id]
-        assert isinstance(first_up, UniversalPlayer)
-        assert isinstance(second_up, UniversalPlayer)
-
-    @pytest.mark.asyncio
-    async def test_path_b_first_creates_then_second_gets_separate(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Path B: First protocol player creates universal, second gets separate.
-
-        Scenario: AirPlay and DLNA create a universal player together.
-        Then a second AirPlay arrives and gets its own separate universal player.
-        """
-        controller, _ = self._setup_e2e_controller(mock_mass)
-
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-
-        ap1 = MockPlayer(
-            ap_provider,
-            "ap_1",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap1.set_initialized()
-
-        dlna1 = MockPlayer(
-            dlna_provider,
-            "dlna_1",
-            "DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        dlna1.set_initialized()
-
-        ap2 = MockPlayer(
-            ap_provider,
-            "ap_2",
-            "AirPlay 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap2.set_initialized()
-
-        controller._players = {
-            "ap_1": ap1,
-            "dlna_1": dlna1,
-            "ap_2": ap2,
-        }
-
-        # First: ap1 arrives at delayed eval, finds dlna1 as matching (different domain)
-        # Together they create a universal player
-        await controller._delayed_protocol_evaluation("ap_1")
-
-        assert ap1.protocol_parent_id is not None
-        # dlna1 should also be linked (found by _find_matching_protocol_players)
-        assert dlna1.protocol_parent_id == ap1.protocol_parent_id
-        shared_up_id = ap1.protocol_parent_id
-
-        # Second: ap2 arrives at delayed eval
-        await controller._delayed_protocol_evaluation("ap_2")
-
-        # ap2 should get its own universal player
-        assert ap2.protocol_parent_id is not None
-        assert ap2.protocol_parent_id != shared_up_id
-        assert ap2.protocol_parent_id in controller._players
-
-        # Shared universal player should have AirPlay + DLNA
-        shared_up = controller._players[shared_up_id]
-        shared_domains = {link.protocol_domain for link in shared_up.linked_output_protocols}
-        assert "airplay" in shared_domains
-        assert "dlna" in shared_domains
-
-    @pytest.mark.asyncio
-    async def test_path_c_sendspin_duplicate_gets_separate_universal(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Path C: Two Sendspin bridge instances on same host get separate universal players.
-
-        Sendspin bridges match via CAST_UUID / AIRPLAY_ID, not MAC. Two bridges
-        on the same host share the same MAC (from ARP) but have different CAST_UUIDs.
-        Each should get its own universal player.
-        """
-        controller, _ = self._setup_e2e_controller(mock_mass)
-
-        sendspin_provider = MockProvider("sendspin", mass=mock_mass)
-
-        # First Sendspin bridge
-        spb1 = MockPlayer(
-            sendspin_provider,
-            "spb_1",
-            "Sendspin Bridge 1",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF",
-                IdentifierType.CAST_UUID: "cast-uuid-111",
-            },
-        )
-        spb1.set_initialized()
-
-        # Second Sendspin bridge (same MAC, different CAST_UUID)
-        spb2 = MockPlayer(
-            sendspin_provider,
-            "spb_2",
-            "Sendspin Bridge 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF",
-                IdentifierType.CAST_UUID: "cast-uuid-222",
-            },
-        )
-        spb2.set_initialized()
-
-        controller._players = {
-            "spb_1": spb1,
-            "spb_2": spb2,
-        }
-
-        # First: spb1 goes through delayed evaluation
-        await controller._delayed_protocol_evaluation("spb_1")
-
-        assert spb1.protocol_parent_id is not None
-        first_up_id = spb1.protocol_parent_id
-
-        # Second: spb2 goes through delayed evaluation
-        # _find_matching_protocol_players skips spb1 (same domain: "sendspin")
-        # _find_matching_universal_player may find the first universal player by MAC
-        # _add_protocol_to_existing_universal refuses (duplicate domain: "sendspin")
-        # Falls through to create separate universal player
-        await controller._delayed_protocol_evaluation("spb_2")
-
-        assert spb2.protocol_parent_id is not None
-        second_up_id = spb2.protocol_parent_id
-
-        # Each should have its own universal player
-        assert first_up_id != second_up_id
-        assert first_up_id in controller._players
-        assert second_up_id in controller._players
-
-        first_up = controller._players[first_up_id]
-        second_up = controller._players[second_up_id]
-        assert isinstance(first_up, UniversalPlayer)
-        assert isinstance(second_up, UniversalPlayer)
-
-    @pytest.mark.asyncio
-    async def test_three_airplay_instances_get_separate_universals(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Test that three AirPlay instances each get their own universal player.
-
-        Exercises the flow when there are 3+ instances of the same protocol.
-        """
-        controller, _ = self._setup_e2e_controller(mock_mass)
-
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        players = []
-        for i in range(1, 4):
-            p = MockPlayer(
-                ap_provider,
-                f"ap_{i}",
-                f"AirPlay Instance {i}",
-                player_type=PlayerType.PROTOCOL,
-                identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-            )
-            p.set_initialized()
-            players.append(p)
-
-        controller._players = {p.player_id: p for p in players}
-
-        # Run delayed evaluation for each in sequence
-        for p in players:
-            await controller._delayed_protocol_evaluation(p.player_id)
-
-        # Each should have its own universal player
-        parent_ids = {p.protocol_parent_id for p in players}
-        assert None not in parent_ids
-        # All three should have distinct parents
-        assert len(parent_ids) == 3
-
-        # All three universal players should exist
-        for pid in parent_ids:
-            assert pid in controller._players
-            assert isinstance(controller._players[pid], UniversalPlayer)
-
-    @pytest.mark.asyncio
-    async def test_same_domain_same_ip_get_separate_universals(self, mock_mass: MagicMock) -> None:
-        """
-        Test that multiple instances of the same protocol on the same host stay separate.
-
-        Scenario: 3 shairport-sync AirPlay instances on the same Raspberry Pi.
-        All share the same IP and have locally-administered MACs.
-        The IP fallback must NOT merge them — domain dedup takes precedence.
-        """
-        controller, _ = self._setup_e2e_controller(mock_mass)
-
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        players = []
-        for i in range(1, 4):
-            p = MockPlayer(
-                ap_provider,
-                f"ap_{i}",
-                f"Shairport Zone {i}",
-                player_type=PlayerType.PROTOCOL,
-                identifiers={
-                    # Each has a distinct LA MAC (as shairport-sync generates)
-                    IdentifierType.MAC_ADDRESS: f"02:AA:BB:CC:DD:{i:02X}",
-                    IdentifierType.IP_ADDRESS: "192.168.1.10",
-                },
-            )
-            p.set_initialized()
-            players.append(p)
-
-        controller._players = {p.player_id: p for p in players}
-
-        for p in players:
-            await controller._delayed_protocol_evaluation(p.player_id)
-
-        # Each should have its own universal player (NOT merged)
-        parent_ids = {p.protocol_parent_id for p in players}
-        assert None not in parent_ids
-        assert len(parent_ids) == 3
-
-    @pytest.mark.asyncio
-    async def test_same_domain_same_mac_get_separate_universals(self, mock_mass: MagicMock) -> None:
-        """
-        Test that two snapcast instances with the same ARP-resolved MAC stay separate.
-
-        Scenario: Two snapcast clients on the same Mac mini. Both have distinct
-        locally-administered MACs but ARP resolves both to the same real hardware MAC.
-        They should each get their own universal player, not be merged.
-        """
-        controller, _ = self._setup_e2e_controller(mock_mass)
-
-        snap_provider = MockProvider("snapcast", mass=mock_mass)
-        snap1 = MockPlayer(
-            snap_provider,
-            "ma_cea0b4ed2221",
-            "Mac-mini-15269.local",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                # ARP-enriched: both resolve to same real MAC
-                IdentifierType.MAC_ADDRESS: "D0:11:E5:00:67:2F",
-                IdentifierType.IP_ADDRESS: "192.168.1.42",
-            },
-        )
-        snap2 = MockPlayer(
-            snap_provider,
-            "ma_cea0b4ed2220",
-            "Mac-mini-63197.local",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "D0:11:E5:00:67:2F",
-                IdentifierType.IP_ADDRESS: "192.168.1.42",
-            },
-        )
-        snap1._attr_available = False
-        snap1._cache.clear()
-        snap1.update_state(signal_event=False)
-        snap2._attr_available = False
-        snap2._cache.clear()
-        snap2.update_state(signal_event=False)
-        snap1.set_initialized()
-        snap2.set_initialized()
-
-        controller._players = {"ma_cea0b4ed2221": snap1, "ma_cea0b4ed2220": snap2}
-
-        await controller._delayed_protocol_evaluation("ma_cea0b4ed2221")
-        await controller._delayed_protocol_evaluation("ma_cea0b4ed2220")
-
-        # Each should have its own universal player
-        assert snap1.protocol_parent_id is not None
-        assert snap2.protocol_parent_id is not None
-        assert snap1.protocol_parent_id != snap2.protocol_parent_id
-
-    @pytest.mark.asyncio
-    async def test_mixed_protocols_plus_duplicate_creates_correct_topology(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Test that mixed protocols + duplicate create correct player topology.
-
-        Scenario:
-        - Device has AirPlay, DLNA, and Chromecast protocols
-        - Plus a second AirPlay instance (duplicate)
-        Result:
-        - One universal player with AirPlay + DLNA + Chromecast
-        - One separate universal player for the second AirPlay
-        """
-        controller, _ = self._setup_e2e_controller(mock_mass)
-
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        cc_provider = MockProvider("chromecast", mass=mock_mass)
-
-        ap1 = MockPlayer(
-            ap_provider,
-            "ap_1",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap1.set_initialized()
-
-        dlna1 = MockPlayer(
-            dlna_provider,
-            "dlna_1",
-            "DLNA",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        dlna1.set_initialized()
-
-        cc1 = MockPlayer(
-            cc_provider,
-            "cc_1",
-            "Chromecast",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        cc1.set_initialized()
-
-        ap2 = MockPlayer(
-            ap_provider,
-            "ap_2",
-            "AirPlay Duplicate",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap2.set_initialized()
-
-        controller._players = {
-            "ap_1": ap1,
-            "dlna_1": dlna1,
-            "cc_1": cc1,
-            "ap_2": ap2,
-        }
-
-        # ap1 goes through delayed eval - finds dlna1 and cc1 as matching
-        # (different domains), creates universal player with all three
-        await controller._delayed_protocol_evaluation("ap_1")
-
-        assert ap1.protocol_parent_id is not None
-        assert dlna1.protocol_parent_id == ap1.protocol_parent_id
-        assert cc1.protocol_parent_id == ap1.protocol_parent_id
-        shared_up_id = ap1.protocol_parent_id
-
-        # ap2 goes through delayed eval - finds universal player but is rejected
-        await controller._delayed_protocol_evaluation("ap_2")
-
-        assert ap2.protocol_parent_id is not None
-        assert ap2.protocol_parent_id != shared_up_id
-
-        # Shared universal player should have 3 protocols
-        shared_up = controller._players[shared_up_id]
-        shared_domains = {link.protocol_domain for link in shared_up.linked_output_protocols}
-        assert shared_domains == {"airplay", "dlna", "chromecast"}
-
-
-class TestSiblingProtocolMatching:
-    """
-    Tests for sibling protocol matching via _match_via_linked_protocols.
-
-    When a native player (e.g., HEOS) doesn't have its own MAC/serial identifiers
-    but has protocol players (e.g., AirPlay) already linked, a new protocol player
-    (e.g., Sendspin bridge) should be matched to the native player through the
-    shared identifiers of sibling protocols.
-    """
-
-    def test_sendspin_matches_heos_via_airplay_sibling(self, mock_mass: MagicMock) -> None:
-        """
-        Test Sendspin links to HEOS through AirPlay's shared AIRPLAY_ID.
-
-        HEOS has no MAC/UUID identifiers. AirPlay is already linked to HEOS.
-        Sendspin has AIRPLAY_ID matching AirPlay. Sibling matching should link
-        Sendspin to HEOS.
-        """
-        controller = PlayerController(mock_mass)
-
-        # HEOS native player - no MAC, no serial, no UUID (just IP from discovery)
-        heos_provider = MockProvider("heos", mass=mock_mass)
-        heos_player = MockPlayer(
-            heos_provider,
-            "2140037800",
-            "Denon AVR-X2700H",
-            player_type=PlayerType.PLAYER,
-        )
-        heos_player._attr_supported_features = {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA}
-        heos_player._cache.clear()
-        heos_player.set_initialized()
-
-        # AirPlay protocol player already linked to HEOS
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        ap_player = MockPlayer(
-            ap_provider,
-            "ap000678747b16",
-            "Denon AVR-X2700H (AirPlay)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "00:06:78:74:7B:16",
-                IdentifierType.AIRPLAY_ID: "ap000678747b16",
-            },
-        )
-        ap_player.set_initialized()
-
-        # Link AirPlay to HEOS
-        controller._players = {
-            "2140037800": heos_player,
-            "ap000678747b16": ap_player,
-        }
-        controller._add_protocol_link(heos_player, ap_player, "airplay")
-        assert ap_player.protocol_parent_id == "2140037800"
-
-        # Sendspin bridge with AIRPLAY_ID matching AirPlay
-        spb_provider = MockProvider("sendspin", mass=mock_mass)
-        spb_player = MockPlayer(
-            spb_provider,
-            "spb_000678747b16",
-            "Denon AVR-X2700H (Sendspin)",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "00:06:78:74:7B:16",
-                IdentifierType.AIRPLAY_ID: "ap000678747b16",
-            },
-        )
-        spb_player.set_initialized()
-        controller._players["spb_000678747b16"] = spb_player
-
-        # Direct identifier match would fail (HEOS has no identifiers)
-        assert controller._identifiers_match(heos_player, spb_player, "sendspin") is False
-
-        # Sibling matching should succeed through AirPlay's identifiers
-        assert controller._match_via_linked_protocols(heos_player, spb_player, "sendspin") is True
-        assert spb_player.protocol_parent_id == "2140037800"
-
-    def test_sibling_match_no_linked_protocols(self, mock_mass: MagicMock) -> None:
-        """Test sibling matching returns False when native player has no linked protocols."""
-        controller = PlayerController(mock_mass)
-
-        heos_provider = MockProvider("heos", mass=mock_mass)
-        heos_player = MockPlayer(
-            heos_provider, "heos_1", "HEOS Player", player_type=PlayerType.PLAYER
-        )
-        heos_player.set_initialized()
-
-        spb_provider = MockProvider("sendspin", mass=mock_mass)
-        spb_player = MockPlayer(
-            spb_provider,
-            "spb_1",
-            "Sendspin",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.AIRPLAY_ID: "ap_1"},
-        )
-        spb_player.set_initialized()
-
-        controller._players = {"heos_1": heos_player, "spb_1": spb_player}
-
-        assert controller._match_via_linked_protocols(heos_player, spb_player, "sendspin") is False
-
-    def test_sibling_match_no_identifier_overlap(self, mock_mass: MagicMock) -> None:
-        """Test sibling matching returns False when identifiers don't overlap."""
-        controller = PlayerController(mock_mass)
-
-        heos_provider = MockProvider("heos", mass=mock_mass)
-        heos_player = MockPlayer(
-            heos_provider, "heos_1", "HEOS Player", player_type=PlayerType.PLAYER
-        )
-        heos_player.set_initialized()
-
-        # AirPlay with one MAC
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        ap_player = MockPlayer(
-            ap_provider,
-            "ap_1",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap_player.set_initialized()
-
-        controller._players = {"heos_1": heos_player, "ap_1": ap_player}
-        controller._add_protocol_link(heos_player, ap_player, "airplay")
-
-        # Sendspin with different MAC, no shared identifiers
-        spb_provider = MockProvider("sendspin", mass=mock_mass)
-        spb_player = MockPlayer(
-            spb_provider,
-            "spb_1",
-            "Sendspin",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "11:22:33:44:55:66"},
-        )
-        spb_player.set_initialized()
-        controller._players["spb_1"] = spb_player
-
-        assert controller._match_via_linked_protocols(heos_player, spb_player, "sendspin") is False
-        assert spb_player.protocol_parent_id is None
-
-    def test_sibling_match_refuses_duplicate_domain(self, mock_mass: MagicMock) -> None:
-        """Test sibling matching refuses link when domain is already active on native player."""
-        controller = PlayerController(mock_mass)
-
-        heos_provider = MockProvider("heos", mass=mock_mass)
-        heos_player = MockPlayer(
-            heos_provider, "heos_1", "HEOS Player", player_type=PlayerType.PLAYER
-        )
-        heos_player.set_initialized()
-
-        # AirPlay already linked
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        ap_player = MockPlayer(
-            ap_provider,
-            "ap_1",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap_player.set_initialized()
-
-        controller._players = {"heos_1": heos_player, "ap_1": ap_player}
-        controller._add_protocol_link(heos_player, ap_player, "airplay")
-
-        # Second AirPlay instance with same MAC - should be refused (duplicate domain)
-        ap2 = MockPlayer(
-            ap_provider,
-            "ap_2",
-            "AirPlay 2",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        ap2.set_initialized()
-        controller._players["ap_2"] = ap2
-
-        assert controller._match_via_linked_protocols(heos_player, ap2, "airplay") is False
-        assert ap2.protocol_parent_id is None
-
-    def test_try_link_to_existing_uses_sibling_matching(self, mock_mass: MagicMock) -> None:
-        """Test _try_link_to_existing_player falls back to sibling matching."""
-        controller = PlayerController(mock_mass)
-
-        # No cached protocol IDs for HEOS
-        mock_mass.config.get = MagicMock(return_value=[])
-
-        heos_provider = MockProvider("heos", mass=mock_mass)
-        heos_player = MockPlayer(
-            heos_provider,
-            "2140037800",
-            "Denon AVR-X2700H",
-            player_type=PlayerType.PLAYER,
-        )
-        heos_player.set_initialized()
-
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        ap_player = MockPlayer(
-            ap_provider,
-            "ap000678747b16",
-            "Denon AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.AIRPLAY_ID: "ap000678747b16"},
-        )
-        ap_player.set_initialized()
-
-        controller._players = {
-            "2140037800": heos_player,
-            "ap000678747b16": ap_player,
-        }
-        controller._add_protocol_link(heos_player, ap_player, "airplay")
-
-        # Sendspin with matching AIRPLAY_ID
-        spb_provider = MockProvider("sendspin", mass=mock_mass)
-        spb_player = MockPlayer(
-            spb_provider,
-            "spb_000678747b16",
-            "Denon Sendspin",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.AIRPLAY_ID: "ap000678747b16"},
-        )
-        spb_player.set_initialized()
-        controller._players["spb_000678747b16"] = spb_player
-
-        # _try_link_to_existing_player should succeed via sibling matching
-        result = controller._try_link_to_existing_player(spb_player, "sendspin")
-        assert result is True
-        assert spb_player.protocol_parent_id == "2140037800"
-
-
-class TestDelayedEvalRetry:
-    """
-    Tests for the retry of _try_link_to_existing_player in _delayed_protocol_evaluation.
-
-    When a protocol player's delayed evaluation fires, native players may have
-    registered during the delay period. The retry ensures they are checked before
-    falling through to universal player creation.
-    """
-
-    @pytest.mark.asyncio
-    async def test_delayed_eval_links_to_native_registered_during_delay(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Test delayed eval links to a native player that registered during the delay.
-
-        Scenario: Sendspin registers before HEOS. The delayed evaluation fires
-        after HEOS has registered and has AirPlay linked. The retry should find
-        HEOS via sibling matching and link Sendspin.
-        """
-        controller, _ = TestEndToEndDuplicateProtocol._setup_e2e_controller(mock_mass)
-
-        # No cached protocol IDs
-        mock_mass.config.get = MagicMock(return_value=[])
-
-        # HEOS native player (no device identifiers)
-        heos_provider = MockProvider("heos", mass=mock_mass)
-        heos_player = MockPlayer(
-            heos_provider,
-            "2140037800",
-            "Denon AVR-X2700H",
-            player_type=PlayerType.PLAYER,
-        )
-        heos_player._attr_supported_features = {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA}
-        heos_player._cache.clear()
-        heos_player.set_initialized()
-
-        # AirPlay already linked to HEOS
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        ap_player = MockPlayer(
-            ap_provider,
-            "ap000678747b16",
-            "Denon AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "00:06:78:74:7B:16",
-                IdentifierType.AIRPLAY_ID: "ap000678747b16",
-            },
-        )
-        ap_player.set_initialized()
-        ap_player.set_protocol_parent_id("2140037800")
-
-        # Sendspin (not yet linked)
-        spb_provider = MockProvider("sendspin", mass=mock_mass)
-        spb_player = MockPlayer(
-            spb_provider,
-            "spb_000678747b16",
-            "Denon Sendspin",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "00:06:78:74:7B:16",
-                IdentifierType.AIRPLAY_ID: "ap000678747b16",
-            },
-        )
-        spb_player.set_initialized()
-
-        # Set up players dict (simulating: HEOS registered during the delay)
-        controller._players = {
-            "2140037800": heos_player,
-            "ap000678747b16": ap_player,
-            "spb_000678747b16": spb_player,
-        }
-
-        # Link AirPlay to HEOS
-        controller._add_protocol_link(heos_player, ap_player, "airplay")
-
-        # Run delayed evaluation for Sendspin
-        await controller._delayed_protocol_evaluation("spb_000678747b16")
-
-        # Sendspin should be linked to HEOS, not a new universal player
-        assert spb_player.protocol_parent_id == "2140037800"
-
-    @pytest.mark.asyncio
-    async def test_delayed_eval_skips_already_linked(self, mock_mass: MagicMock) -> None:
-        """Test delayed eval returns early if protocol player was linked during the delay."""
-        controller, _ = TestEndToEndDuplicateProtocol._setup_e2e_controller(mock_mass)
-
-        spb_provider = MockProvider("sendspin", mass=mock_mass)
-        spb_player = MockPlayer(
-            spb_provider,
-            "spb_1",
-            "Sendspin",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={IdentifierType.AIRPLAY_ID: "ap_1"},
-        )
-        spb_player.set_initialized()
-        # Simulate it was linked during the delay
-        spb_player.set_protocol_parent_id("some_parent")
-
-        controller._players = {"spb_1": spb_player}
-
-        # Should return early without creating universal player
-        await controller._delayed_protocol_evaluation("spb_1")
-        assert spb_player.protocol_parent_id == "some_parent"
-
-
-class TestNativePlayerSiblingLinking:
-    """
-    Tests for the second pass in _try_link_protocols_to_native using sibling matching.
-
-    After a native player registers and recovers cached protocol links, the second
-    pass should match remaining unlinked protocol players via sibling identifiers.
-    """
-
-    def test_native_registration_links_sendspin_via_sibling(self, mock_mass: MagicMock) -> None:
-        """
-        Test HEOS registration links Sendspin via AirPlay sibling identifiers.
-
-        Scenario: Sendspin registered before HEOS. When HEOS registers, the first
-        pass can't match Sendspin (no direct identifiers). After recovering cached
-        AirPlay link, the second pass matches Sendspin via AirPlay's AIRPLAY_ID.
-        """
-        controller = PlayerController(mock_mass)
-
-        # Set up config to return cached AirPlay link for HEOS
-        def config_get_side_effect(key: str, default: object = None) -> object:
-            if key == "players/2140037800/values/linked_protocol_ids":
-                return ["ap000678747b16"]
-            if key == "players/ap000678747b16":
-                return {
-                    "provider": "airplay--test",
-                    "player_type": "protocol",
-                    "values": {"protocol_parent_id": "2140037800"},
-                }
-            if key == "players":
-                return {
-                    "ap000678747b16": {
-                        "provider": "airplay--test",
-                        "player_type": "protocol",
-                        "values": {"protocol_parent_id": "2140037800"},
-                    },
-                    "spb_000678747b16": {
-                        "provider": "sendspin--test",
-                        "player_type": "protocol",
-                        "values": {},
-                    },
-                }
-            return default
-
-        mock_mass.config.get = MagicMock(side_effect=config_get_side_effect)
-        mock_mass.get_provider = MagicMock(return_value=None)
-
-        # AirPlay protocol player (already registered, waiting for parent)
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        ap_player = MockPlayer(
-            ap_provider,
-            "ap000678747b16",
-            "Denon AirPlay",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "00:06:78:74:7B:16",
-                IdentifierType.AIRPLAY_ID: "ap000678747b16",
-            },
-        )
-        ap_player.set_initialized()
-        # AirPlay has cached parent set but parent hasn't registered yet
-        ap_player.set_protocol_parent_id("2140037800")
-
-        # Sendspin (registered, not linked)
-        spb_provider = MockProvider("sendspin", mass=mock_mass)
-        spb_player = MockPlayer(
-            spb_provider,
-            "spb_000678747b16",
-            "Denon Sendspin",
-            player_type=PlayerType.PROTOCOL,
-            identifiers={
-                IdentifierType.MAC_ADDRESS: "00:06:78:74:7B:16",
-                IdentifierType.AIRPLAY_ID: "ap000678747b16",
-            },
-        )
-        spb_player.set_initialized()
-
-        # HEOS native player registers now
-        heos_provider = MockProvider("heos", mass=mock_mass)
-        heos_player = MockPlayer(
-            heos_provider,
-            "2140037800",
-            "Denon AVR-X2700H",
-            player_type=PlayerType.PLAYER,
-        )
-        heos_player._attr_supported_features = {PlayerFeature.VOLUME_SET, PlayerFeature.PLAY_MEDIA}
-        heos_player._cache.clear()
-        heos_player.set_initialized()
-
-        controller._players = {
-            "ap000678747b16": ap_player,
-            "spb_000678747b16": spb_player,
-            "2140037800": heos_player,
-        }
-
-        # Simulate what happens when HEOS registers
-        controller._try_link_protocols_to_native(heos_player)
-
-        # AirPlay should be recovered from cache (linked_output_protocols)
-        airplay_linked = any(
-            link.output_protocol_id == "ap000678747b16"
-            for link in heos_player.linked_output_protocols
-        )
-        assert airplay_linked, "AirPlay should be recovered from cached protocol links"
-
-        # Sendspin should be linked via sibling matching (second pass)
-        assert spb_player.protocol_parent_id == "2140037800"
-        sendspin_linked = any(
-            link.output_protocol_id == "spb_000678747b16"
-            for link in heos_player.linked_output_protocols
-        )
-        assert sendspin_linked, "Sendspin should be linked via sibling protocol matching"
+        assert identifiers_match(controller._identity_of(airplay), controller._identity_of(dlna))
 
 
 class TestMultiMACMatching:
     """Tests for multi-MAC matching (reported MAC vs ARP MAC)."""
 
-    def test_match_on_reported_mac_when_arp_mac_differs(self, mock_mass: MagicMock) -> None:
-        """Two players match when one's reported MAC equals the other's ARP-resolved MAC."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        # Player A has ARP-resolved MAC in identifiers, reported MAC saved in extra_data
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
+    @staticmethod
+    def _protocols(
+        mac_a: str, mac_b: str
+    ) -> tuple[PlayerController, MagicMock, MockProtocol, MockProtocol]:
+        """Return the controller, its server and two protocols reporting the given MACs."""
+        controller, mass = _server()
+        protocol_a = MockProtocol(
+            MockProvider("test", mass=mass),
+            "protocol_a",
+            "Protocol A",
+            identifiers={IdentifierType.MAC_ADDRESS: mac_a},
         )
-        player_a.extra_data["reported_mac"] = "AA:BB:CC:DD:EE:02"
-
-        # Player B has a MAC that matches player_a's reported MAC
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
+        protocol_b = MockProtocol(
+            MockProvider("other", mass=mass),
+            "protocol_b",
+            "Protocol B",
+            identifiers={IdentifierType.MAC_ADDRESS: mac_b},
         )
+        return controller, mass, protocol_a, protocol_b
 
-        assert controller._identifiers_match(player_a, player_b) is True
+    def test_match_on_reported_mac_when_arp_mac_differs(self) -> None:
+        """Two protocols match when one's reported MAC equals the other's ARP-resolved MAC."""
+        # A has its ARP-resolved MAC in its identifiers, the MAC its provider reported apart
+        controller, _, protocol_a, protocol_b = self._protocols(
+            "AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"
+        )
+        protocol_a.set_reported_mac("AA:BB:CC:DD:EE:02")
 
-    def test_match_on_reported_mac_reverse(self, mock_mass: MagicMock) -> None:
-        """Match when player_b's reported MAC matches player_a's ARP MAC."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:02"},
+        assert identifiers_match(
+            controller._identity_of(protocol_a), controller._identity_of(protocol_b)
         )
 
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
+    def test_match_on_reported_mac_reverse(self) -> None:
+        """Match when protocol_b's reported MAC matches protocol_a's ARP MAC."""
+        controller, _, protocol_a, protocol_b = self._protocols(
+            "AA:BB:CC:DD:EE:02", "AA:BB:CC:DD:EE:01"
         )
-        player_b.extra_data["reported_mac"] = "AA:BB:CC:DD:EE:02"
+        protocol_b.set_reported_mac("AA:BB:CC:DD:EE:02")
 
-        assert controller._identifiers_match(player_a, player_b) is True
-
-    def test_no_match_when_both_macs_differ(self, mock_mass: MagicMock) -> None:
-        """No match when all MACs differ between players."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
+        assert identifiers_match(
+            controller._identity_of(protocol_a), controller._identity_of(protocol_b)
         )
-        player_a.extra_data["reported_mac"] = "AA:BB:CC:DD:EE:02"
 
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:03"},
+    def test_no_match_when_both_macs_differ(self) -> None:
+        """No match when all MACs differ between protocols."""
+        controller, _, protocol_a, protocol_b = self._protocols(
+            "AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:03"
         )
-        player_b.extra_data["reported_mac"] = "AA:BB:CC:DD:EE:04"
+        protocol_a.set_reported_mac("AA:BB:CC:DD:EE:02")
+        protocol_b.set_reported_mac("AA:BB:CC:DD:EE:04")
 
-        assert controller._identifiers_match(player_a, player_b) is False
+        assert not identifiers_match(
+            controller._identity_of(protocol_a), controller._identity_of(protocol_b)
+        )
 
-    def test_match_reported_mac_with_la_bit_normalization(self, mock_mass: MagicMock) -> None:
+    def test_match_reported_mac_with_la_bit_normalization(self) -> None:
         """Reported MAC matching also applies LA bit normalization."""
-        controller = PlayerController(mock_mass)
-
-        provider = MockProvider("test")
-        # Player A has ARP MAC, reported MAC has LA bit set
-        player_a = MockPlayer(
-            provider,
-            "player_a",
-            "Player A",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:01"},
+        # A has its ARP MAC, the reported MAC has the LA bit set; B has the hardware MAC
+        controller, _, protocol_a, protocol_b = self._protocols(
+            "AA:BB:CC:DD:EE:01", "54:78:C9:E6:0D:A0"
         )
-        player_a.extra_data["reported_mac"] = "56:78:C9:E6:0D:A0"  # LA variant
+        protocol_a.set_reported_mac("56:78:C9:E6:0D:A0")  # LA variant
 
-        # Player B has the hardware MAC
-        player_b = MockPlayer(
-            provider,
-            "player_b",
-            "Player B",
-            identifiers={IdentifierType.MAC_ADDRESS: "54:78:C9:E6:0D:A0"},  # real MAC
+        assert identifiers_match(
+            controller._identity_of(protocol_a), controller._identity_of(protocol_b)
         )
 
-        assert controller._identifiers_match(player_a, player_b) is True
-
-
-class TestProtocolParentIdPersistence:
-    """Tests for protocol_parent_id persistence for all parent types."""
-
-    def test_parent_id_saved_for_universal_parent(self, mock_mass: MagicMock) -> None:
-        """protocol_parent_id should be saved when linking to a universal player."""
-        controller = PlayerController(mock_mass)
-
-        def _config_get(key: str, default: object = None) -> object:
-            # Protocol player config must exist for _save_protocol_parent_id to write
-            if key == "players/airplay_test":
-                return {"enabled": True}
-            return default if default is not None else []
-
-        mock_mass.config.get = MagicMock(side_effect=_config_get)
-
-        universal_provider = create_mock_universal_provider(mock_mass)
-        parent = UniversalPlayer(
-            provider=universal_provider,
-            player_id="up_test",
-            name="Test Universal",
-            device_info=DeviceInfo(),
-            protocol_player_ids=[],
+    def test_match_on_arp_mac_while_the_provider_reports_its_own(self) -> None:
+        """A protocol keeps the ARP-resolved MAC when its provider reports its own MAC again."""
+        controller, mass, protocol_a, protocol_b = self._protocols(
+            "AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"
         )
-        parent.update_state(signal_event=False)
-
-        protocol_provider = MockProvider("airplay")
-        protocol_player = MockPlayer(
-            protocol_provider,
-            "airplay_test",
-            "AirPlay Test",
-            player_type=PlayerType.PROTOCOL,
+        cached = {("protocol_a", CONF_CACHED_ARP_MAC): "AA:BB:CC:DD:EE:02"}
+        mass.config.get_protocol_value = MagicMock(
+            side_effect=lambda protocol_id, key, default=None: cached.get(
+                (protocol_id, key), default
+            )
         )
 
-        controller._players = {
-            "up_test": parent,
-            "airplay_test": protocol_player,
-        }
-
-        controller._add_protocol_link(parent, protocol_player, "airplay")
-
-        # Verify _save_protocol_parent_id was called (config.set with parent ID)
-        config_set_calls = [
-            call
-            for call in mock_mass.config.set.call_args_list
-            if "protocol_parent_id" in str(call)
-        ]
-        assert len(config_set_calls) >= 1, (
-            "protocol_parent_id should be saved for universal player parents"
-        )
-
-    def test_parent_id_cleared_for_universal_parent(self, mock_mass: MagicMock) -> None:
-        """protocol_parent_id should be cleared when unlinking from a universal player."""
-        controller = PlayerController(mock_mass)
-        mock_mass.config.get = MagicMock(return_value={"enabled": True})
-
-        universal_provider = create_mock_universal_provider(mock_mass)
-        parent = UniversalPlayer(
-            provider=universal_provider,
-            player_id="up_test",
-            name="Test Universal",
-            device_info=DeviceInfo(),
-            protocol_player_ids=["airplay_test"],
-        )
-        parent.update_state(signal_event=False)
-
-        protocol_provider = MockProvider("airplay")
-        protocol_player = MockPlayer(
-            protocol_provider,
-            "airplay_test",
-            "AirPlay Test",
-            player_type=PlayerType.PROTOCOL,
-        )
-        protocol_player.set_protocol_parent_id("up_test")
-
-        # Set up linked protocols
-        parent.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_test",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                )
-            ]
-        )
-
-        controller._players = {
-            "up_test": parent,
-            "airplay_test": protocol_player,
-        }
-
-        controller._remove_protocol_link(parent, "airplay_test")
-
-        # Verify protocol_parent_id was cleared in config
-        config_set_calls = [
-            call
-            for call in mock_mass.config.set.call_args_list
-            if "protocol_parent_id" in str(call) and call.args[1] is None
-        ]
-        assert len(config_set_calls) >= 1, (
-            "protocol_parent_id should be cleared for universal player parents"
-        )
-
-
-class TestCleanupProtocolLinks:
-    """Tests for protocol link cleanup on player removal."""
-
-    def test_cleanup_clears_config_parent_id(self, mock_mass: MagicMock) -> None:
-        """When a universal player is removed, protocol parent_ids are cleared in config."""
-        controller = PlayerController(mock_mass)
-        mock_mass.config.get = MagicMock(return_value={"enabled": True})
-
-        universal_provider = create_mock_universal_provider(mock_mass)
-        parent = UniversalPlayer(
-            provider=universal_provider,
-            player_id="up_test",
-            name="Test Universal",
-            device_info=DeviceInfo(),
-            protocol_player_ids=["airplay_test"],
-        )
-        parent.update_state(signal_event=False)
-
-        protocol_provider = MockProvider("airplay")
-        protocol_player = MockPlayer(
-            protocol_provider,
-            "airplay_test",
-            "AirPlay Test",
-            player_type=PlayerType.PROTOCOL,
-        )
-        protocol_player.set_protocol_parent_id("up_test")
-
-        parent.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_test",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                )
-            ]
-        )
-
-        controller._players = {
-            "up_test": parent,
-            "airplay_test": protocol_player,
-        }
-
-        controller._cleanup_protocol_links(parent)
-
-        # Verify protocol_parent_id was cleared in config
-        config_set_calls = [
-            call
-            for call in mock_mass.config.set.call_args_list
-            if "airplay_test" in str(call) and "protocol_parent_id" in str(call)
-        ]
-        assert len(config_set_calls) >= 1, (
-            "protocol_parent_id should be cleared in config on parent removal"
-        )
-        # Verify in-memory parent cleared
-        assert protocol_player.protocol_parent_id is None
-
-    def test_cleanup_native_parent_schedules_protocol_re_evaluation(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Permanent native parent removal should reset links and reschedule protocols."""
-        controller = PlayerController(mock_mass)
-
-        config_store: dict[str, object] = {
-            "players/sonos_1": {"enabled": True},
-            "players/sonos_1/values/linked_protocol_ids": ["airplay_live", "dlna_cached"],
-            "players/airplay_live": {"enabled": True},
-            "players/dlna_cached": {"enabled": True},
-        }
-
-        def config_get(key: str, default: object = None) -> object:
-            return config_store.get(key, default)
-
-        def config_set(key: str, value: object) -> None:
-            config_store[key] = value
-
-        mock_mass.config.get = MagicMock(side_effect=config_get)
-        mock_mass.config.set = MagicMock(side_effect=config_set)
-
-        native_provider = MockProvider("sonos", mass=mock_mass)
-        parent = MockPlayer(
-            native_provider,
-            "sonos_1",
-            "Sonos",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-
-        protocol_provider = MockProvider("airplay", mass=mock_mass)
-        protocol_player = MockPlayer(
-            protocol_provider,
-            "airplay_live",
-            "AirPlay Test",
-            player_type=PlayerType.PROTOCOL,
-        )
-        protocol_player.set_protocol_parent_id("sonos_1")
-
-        parent.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_live",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                )
-            ]
-        )
-
-        controller._players = {
-            "sonos_1": parent,
-            "airplay_live": protocol_player,
-        }
-
-        with patch.object(controller, "_schedule_protocol_evaluation") as mock_schedule:
-            controller._cleanup_protocol_links(parent)
-
-        assert protocol_player.protocol_parent_id is None
-        assert config_store["players/airplay_live/values/protocol_parent_id"] is None
-        assert config_store["players/dlna_cached/values/protocol_parent_id"] is None
-        mock_schedule.assert_called_once_with(protocol_player)
-
-    def test_cleanup_universal_parent_clears_cached_only_protocol_ids(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Universal cleanup should also clear cached protocol ids that are not active."""
-        controller = PlayerController(mock_mass)
-
-        config_store: dict[str, object] = {
-            "players/up_test": {"enabled": True},
-            "players/airplay_live": {"enabled": True},
-            "players/dlna_cached": {"enabled": True},
-        }
-
-        def config_get(key: str, default: object = None) -> object:
-            return config_store.get(key, default)
-
-        def config_set(key: str, value: object) -> None:
-            config_store[key] = value
-
-        mock_mass.config.get = MagicMock(side_effect=config_get)
-        mock_mass.config.set = MagicMock(side_effect=config_set)
-
-        universal_provider = create_mock_universal_provider(mock_mass)
-        parent = UniversalPlayer(
-            provider=universal_provider,
-            player_id="up_test",
-            name="Test Universal",
-            device_info=DeviceInfo(),
-            protocol_player_ids=["airplay_live", "dlna_cached"],
-        )
-        parent.update_state(signal_event=False)
-
-        protocol_provider = MockProvider("airplay", mass=mock_mass)
-        protocol_player = MockPlayer(
-            protocol_provider,
-            "airplay_live",
-            "AirPlay Test",
-            player_type=PlayerType.PROTOCOL,
-        )
-        protocol_player.set_protocol_parent_id("up_test")
-
-        parent.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="airplay_live",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                )
-            ]
-        )
-
-        controller._players = {
-            "up_test": parent,
-            "airplay_live": protocol_player,
-        }
-
-        with patch.object(controller, "_schedule_protocol_evaluation") as mock_schedule:
-            controller._cleanup_protocol_links(parent)
-
-        assert protocol_player.protocol_parent_id is None
-        assert config_store["players/airplay_live/values/protocol_parent_id"] is None
-        assert config_store["players/dlna_cached/values/protocol_parent_id"] is None
-        mock_schedule.assert_called_once_with(protocol_player)
-
-
-class TestStaleConfigMigration:
-    """Tests for stale protocol_parent_id cleanup on startup."""
-
-    def test_clears_stale_parent_ids(self, mock_mass: MagicMock) -> None:
-        """Stale parent_ids pointing to deleted players are cleared on startup."""
-        controller = PlayerController(mock_mass)
-
-        # Set up config with a protocol player pointing to a deleted universal player
-        mock_mass.config.get = MagicMock(
-            return_value={
-                "airplay_test": {
-                    "player_type": "protocol",
-                    "values": {
-                        "protocol_parent_id": "up_deleted_player",
-                    },
-                },
-                "heos_player": {
-                    "player_type": "player",
-                    "values": {},
-                },
+        assert protocol_a.identifiers == frozenset(
+            {
+                (IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:01"),
+                (IdentifierType.MAC_ADDRESS, "AA:BB:CC:DD:EE:02"),
             }
         )
-
-        controller._cleanup_stale_protocol_parent_ids()
-
-        # Verify the stale parent_id was cleared
-        mock_mass.config.set.assert_any_call(
-            "players/airplay_test/values/protocol_parent_id",
-            None,
+        assert identifiers_match(
+            controller._identity_of(protocol_a), controller._identity_of(protocol_b)
         )
 
-    def test_keeps_valid_parent_ids(self, mock_mass: MagicMock) -> None:
-        """Valid parent_ids pointing to existing players are preserved."""
-        controller = PlayerController(mock_mass)
 
-        mock_mass.config.get = MagicMock(
-            return_value={
-                "airplay_test": {
-                    "player_type": "protocol",
-                    "values": {
-                        "protocol_parent_id": "up_valid_player",
-                    },
-                },
-                "up_valid_player": {
-                    "player_type": "group",
-                    "provider": "universal_player",
-                    "values": {},
-                },
-            }
-        )
-
-        controller._cleanup_stale_protocol_parent_ids()
-
-        # Verify no set calls were made to clear the parent_id
-        for call in mock_mass.config.set.call_args_list:
-            assert "protocol_parent_id" not in str(call), "Valid parent_id should not be cleared"
-
-
-class TestUniversalPlayerRestoreOrphanCleanup:
-    """Tests for UniversalPlayerProvider._restore_player orphan cleanup behavior."""
-
-    @staticmethod
-    def _setup_config_get(
-        mock_mass: MagicMock,
-        universal_id: str,
-        linked_protocol_ids: list[str],
-        protocol_configs: dict[str, dict[str, object]],
-    ) -> None:
-        """Wire mass.config.get to return universal/protocol configs by key."""
-        universal_conf = {
-            "values": {
-                "linked_protocol_ids": list(linked_protocol_ids),
-                "device_identifiers": {},
-                "device_info": {},
-            },
-            "name": "Test Universal",
-        }
-
-        def _get(key: str, default: object = None) -> object:
-            if key == f"players/{universal_id}":
-                return universal_conf
-            for pid, conf in protocol_configs.items():
-                if key == f"players/{pid}":
-                    return conf
-            return default
-
-        mock_mass.config.get.side_effect = _get
-
-    @pytest.mark.asyncio
-    async def test_orphan_protocol_deleted_when_not_registered(self, mock_mass: MagicMock) -> None:
-        """Orphan protocol with no live registration → delete_player_config path."""
-        provider = create_mock_universal_provider(mock_mass)
-        universal_id = "up_test"
-        orphan_id = "spb_orphan"
-
-        self._setup_config_get(
-            mock_mass,
-            universal_id,
-            [orphan_id],
-            {
-                orphan_id: {
-                    "player_type": "protocol",
-                    "values": {"protocol_parent_id": None},
-                },
-            },
-        )
-        mock_mass.players = MagicMock()
-        mock_mass.players.get_player = MagicMock(return_value=None)
-        mock_mass.players.delete_player_config = MagicMock()
-        mock_mass.players.unregister = AsyncMock()
-        mock_mass.config.remove_player_config = AsyncMock()
-
-        await provider._restore_player(universal_id)
-
-        mock_mass.players.delete_player_config.assert_called_once_with(orphan_id)
-        mock_mass.players.unregister.assert_not_called()
-        # With no valid protocols left, the universal is also removed
-        mock_mass.config.remove_player_config.assert_called_once_with(universal_id)
-
-    @pytest.mark.asyncio
-    async def test_orphan_protocol_unregistered_when_active(self, mock_mass: MagicMock) -> None:
-        """Orphan protocol that is currently registered → unregister(permanent=True) path."""
-        provider = create_mock_universal_provider(mock_mass)
-        universal_id = "up_test"
-        orphan_id = "spb_orphan"
-
-        self._setup_config_get(
-            mock_mass,
-            universal_id,
-            [orphan_id],
-            {
-                orphan_id: {
-                    "player_type": "protocol",
-                    "values": {"protocol_parent_id": None},
-                },
-            },
-        )
-        mock_mass.players = MagicMock()
-        mock_mass.players.get_player = MagicMock(return_value=MagicMock())
-        mock_mass.players.delete_player_config = MagicMock()
-        mock_mass.players.unregister = AsyncMock()
-        mock_mass.config.remove_player_config = AsyncMock()
-
-        await provider._restore_player(universal_id)
-
-        mock_mass.players.unregister.assert_awaited_once_with(orphan_id, permanent=True)
-        mock_mass.players.delete_player_config.assert_not_called()
-        mock_mass.config.remove_player_config.assert_called_once_with(universal_id)
-
-    @pytest.mark.asyncio
-    async def test_valid_protocol_kept_and_no_cleanup(self, mock_mass: MagicMock) -> None:
-        """Protocol with a valid protocol_parent_id is kept and no cleanup runs."""
-        provider = create_mock_universal_provider(mock_mass)
-        universal_id = "up_test"
-        protocol_id = "spb_valid"
-
-        self._setup_config_get(
-            mock_mass,
-            universal_id,
-            [protocol_id],
-            {
-                protocol_id: {
-                    "player_type": "protocol",
-                    "values": {"protocol_parent_id": universal_id},
-                },
-            },
-        )
-        mock_mass.players = MagicMock()
-        mock_mass.players.get_player = MagicMock(return_value=None)
-        mock_mass.players.delete_player_config = MagicMock()
-        mock_mass.players.unregister = AsyncMock()
-        mock_mass.players.register_or_update = AsyncMock()
-        mock_mass.config.remove_player_config = AsyncMock()
-        mock_mass.config.get_base_player_config.return_value = create_mock_config("Test Universal")
-
-        await provider._restore_player(universal_id)
-
-        mock_mass.players.delete_player_config.assert_not_called()
-        mock_mass.players.unregister.assert_not_called()
-        mock_mass.config.remove_player_config.assert_not_called()
-        # Universal is constructed and registered with the valid protocol kept
-        mock_mass.players.register_or_update.assert_awaited_once()
-        registered = mock_mass.players.register_or_update.call_args.args[0]
-        assert protocol_id in registered._protocol_player_ids
-
-    @pytest.mark.asyncio
-    async def test_disabled_parent_reparents_and_disables_orphaned_protocols(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """
-        Self-heal: stale UP whose protocols belong to a disabled native parent.
-
-        Restoring such a UP should delete the wrapper, restore each protocol's
-        parent_id back to the rightful (disabled) native parent, and cascade-disable
-        each protocol so the next registration cycle doesn't rebuild the wrapper.
-        """
-        provider = create_mock_universal_provider(mock_mass)
-        universal_id = "up_test"
-        native_parent_id = "sonos_disabled"
-        ap_id = "airplay_1"
-        dlna_id = "dlna_1"
-
-        all_configs = {
-            universal_id: {
-                "values": {
-                    "linked_protocol_ids": [ap_id, dlna_id],
-                    "device_identifiers": {},
-                    "device_info": {},
-                },
-                "name": "Test UP",
-            },
-            native_parent_id: {
-                "enabled": False,
-                "provider": "sonos",
-                "values": {"linked_protocol_ids": [ap_id, dlna_id]},
-            },
-            ap_id: {
-                "player_type": "protocol",
-                "enabled": True,
-                "values": {"protocol_parent_id": universal_id},
-            },
-            dlna_id: {
-                "player_type": "protocol",
-                "enabled": True,
-                "values": {"protocol_parent_id": universal_id},
-            },
-        }
-
-        def _config_get(key: str, default: object = None) -> object:
-            if key == CONF_PLAYERS:
-                return all_configs
-            if key.startswith(f"{CONF_PLAYERS}/"):
-                pid = key.split("/", 1)[1]
-                return all_configs.get(pid, default)
-            return default
-
-        mock_mass.config.get.side_effect = _config_get
-        mock_mass.config.set = MagicMock()
-        mock_mass.config.save_player_config = AsyncMock()
-        mock_mass.config.remove_player_config = AsyncMock()
-        mock_mass.players = MagicMock()
-        mock_mass.players.get_player = MagicMock(return_value=None)
-
-        await provider._restore_player(universal_id)
-
-        # Stale UP is removed
-        mock_mass.config.remove_player_config.assert_awaited_once_with(universal_id)
-
-        # Each protocol's parent_id is restored to the disabled native parent
-        parent_restorations = {
-            call.args[0]: call.args[1]
-            for call in mock_mass.config.set.call_args_list
-            if "protocol_parent_id" in call.args[0]
-        }
-        assert parent_restorations == {
-            f"{CONF_PLAYERS}/{ap_id}/values/protocol_parent_id": native_parent_id,
-            f"{CONF_PLAYERS}/{dlna_id}/values/protocol_parent_id": native_parent_id,
-        }
-
-        # Each protocol is cascade-disabled
-        disabled_ids = {
-            call.args[0] for call in mock_mass.config.save_player_config.await_args_list
-        }
-        assert disabled_ids == {ap_id, dlna_id}
-        for call in mock_mass.config.save_player_config.await_args_list:
-            assert call.args[1] == {ATTR_ENABLED: False}
-
-
-class TestParentDisableCascade:
-    """Tests for cascading enable/disable from a native parent to its protocols."""
-
-    @staticmethod
-    def _make_config(player_id: str, *, enabled: bool, provider: str = "sonos") -> MagicMock:
-        """Build a minimal PlayerConfig mock for on_player_config_change."""
-        config = MagicMock()
-        config.player_id = player_id
-        config.provider = provider
-        config.enabled = enabled
-        config.values = {}
-        return config
-
-    @pytest.mark.asyncio
-    async def test_disabling_native_parent_cascades_disable_to_linked_protocols(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Disabling a native parent saves enabled=False for each linked protocol."""
-        controller = PlayerController(mock_mass)
-
-        native_provider = MockProvider("sonos", mass=mock_mass)
-        native_player = MockPlayer(
-            native_provider,
-            "sonos_native",
-            "Native Speaker",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        # Bypass the power-off branch in on_player_config_change
-        native_player._attr_available = False
-        native_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="ap_1",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                ),
-                OutputProtocol(
-                    output_protocol_id="dlna_1",
-                    name="DLNA",
-                    protocol_domain="dlna",
-                    priority=20,
-                ),
-            ]
-        )
-        controller._players = {native_player.player_id: native_player}
-
-        protocol_configs = {
-            "ap_1": {"enabled": True, "player_type": "protocol"},
-            "dlna_1": {"enabled": True, "player_type": "protocol"},
-        }
-
-        def _config_get(key: str, default: object = None) -> object:
-            if key.startswith(f"{CONF_PLAYERS}/"):
-                pid = key.split("/", 1)[1]
-                return protocol_configs.get(pid, default)
-            return default
-
-        mock_mass.config.get = MagicMock(side_effect=_config_get)
-        mock_mass.config.save_player_config = MagicMock()
-        mock_mass.create_task = MagicMock()
-        mock_mass.get_provider = MagicMock(return_value=MagicMock(spec=PlayerProvider))
-
-        config = self._make_config(native_player.player_id, enabled=False)
-
-        await controller.on_player_config_change(config, {ATTR_ENABLED})
-
-        called = mock_mass.config.save_player_config.call_args_list
-        assert {call.args[0] for call in called} == {"ap_1", "dlna_1"}
-        for call in called:
-            assert call.args[1] == {ATTR_ENABLED: False}
-
-    @pytest.mark.asyncio
-    async def test_enabling_native_parent_cascades_enable_to_linked_protocols(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Re-enabling a native parent saves enabled=True for each (currently disabled) protocol."""
-        controller = PlayerController(mock_mass)
-
-        native_provider = MockProvider("sonos", mass=mock_mass)
-        native_player = MockPlayer(
-            native_provider,
-            "sonos_native",
-            "Native Speaker",
-            identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
-        )
-        native_player._attr_available = False
-        native_player.set_linked_output_protocols(
-            [
-                OutputProtocol(
-                    output_protocol_id="ap_1",
-                    name="AirPlay",
-                    protocol_domain="airplay",
-                    priority=10,
-                ),
-            ]
-        )
-        controller._players = {native_player.player_id: native_player}
-
-        protocol_configs = {
-            "ap_1": {"enabled": False, "player_type": "protocol"},
-        }
-
-        def _config_get(key: str, default: object = None) -> object:
-            if key.startswith(f"{CONF_PLAYERS}/"):
-                pid = key.split("/", 1)[1]
-                return protocol_configs.get(pid, default)
-            return default
-
-        mock_mass.config.get = MagicMock(side_effect=_config_get)
-        mock_mass.config.save_player_config = MagicMock()
-        mock_mass.create_task = MagicMock()
-        mock_mass.get_provider = MagicMock(return_value=MagicMock(spec=PlayerProvider))
-
-        config = self._make_config(native_player.player_id, enabled=True)
-
-        await controller.on_player_config_change(config, {ATTR_ENABLED})
-
-        mock_mass.config.save_player_config.assert_called_once_with("ap_1", {ATTR_ENABLED: True})
-
-    @pytest.mark.asyncio
-    async def test_disabling_native_parent_falls_back_to_cached_protocol_ids(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """When the parent isn't registered, cascade uses cached linked_protocol_ids."""
-        controller = PlayerController(mock_mass)
-
-        # Parent is not in _players (e.g. provider didn't register a disabled parent)
-        controller._players = {}
-
-        cached_protocol_ids = ["ap_cached", "dlna_cached"]
-        protocol_configs = {
-            "ap_cached": {"enabled": True, "player_type": "protocol"},
-            "dlna_cached": {"enabled": True, "player_type": "protocol"},
-        }
-
-        def _config_get(key: str, default: object = None) -> object:
-            if key == f"{CONF_PLAYERS}/unregistered_native/values/linked_protocol_ids":
-                return list(cached_protocol_ids)
-            if key.startswith(f"{CONF_PLAYERS}/"):
-                pid = key.split("/", 1)[1]
-                return protocol_configs.get(pid, default)
-            return default
-
-        mock_mass.config.get = MagicMock(side_effect=_config_get)
-        mock_mass.config.save_player_config = MagicMock()
-        mock_mass.create_task = MagicMock()
-        mock_mass.get_provider = MagicMock(return_value=MagicMock(spec=PlayerProvider))
-
-        config = self._make_config("unregistered_native", enabled=False)
-
-        await controller.on_player_config_change(config, {ATTR_ENABLED})
-
-        called_ids = {call.args[0] for call in mock_mass.config.save_player_config.call_args_list}
-        assert called_ids == set(cached_protocol_ids)
-
-    @pytest.mark.asyncio
-    async def test_toggling_protocol_player_does_not_cascade(self, mock_mass: MagicMock) -> None:
-        """A PROTOCOL-type player flipping enabled must not trigger any cascade."""
-        controller = PlayerController(mock_mass)
-
-        ap_provider = MockProvider("airplay", mass=mock_mass)
-        ap_player = MockPlayer(
-            ap_provider,
-            "ap_1",
-            "AirPlay",
-            player_type=PlayerType.PROTOCOL,
-        )
-        ap_player._attr_available = False
-        controller._players = {ap_player.player_id: ap_player}
-
-        mock_mass.config.save_player_config = MagicMock()
-        mock_mass.create_task = MagicMock()
-        mock_mass.get_provider = MagicMock(return_value=MagicMock(spec=PlayerProvider))
-
-        config = self._make_config(ap_player.player_id, enabled=False, provider="airplay")
-
-        await controller.on_player_config_change(config, {ATTR_ENABLED})
-
-        mock_mass.config.save_player_config.assert_not_called()
-
-
-class TestDelayedEvalDisabledParentGuard:
-    """Tests for the guard in _delayed_protocol_evaluation against disabled parents."""
-
-    @pytest.mark.asyncio
-    async def test_skips_universal_creation_when_cached_parent_is_disabled(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """No universal player is created when the protocol's cached parent is disabled."""
-        controller = PlayerController(mock_mass)
-
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        protocol_player = MockPlayer(
-            dlna_provider,
-            "dlna_orphan",
-            "Orphan DLNA",
-            player_type=PlayerType.PROTOCOL,
-        )
-        protocol_player.set_initialized()
-        controller._players = {protocol_player.player_id: protocol_player}
-
-        cached_parent_id = "sonos_disabled"
-
-        def _config_get(key: str, default: object = None) -> object:
-            if key.endswith("/protocol_parent_id"):
-                return cached_parent_id
-            if key == f"{CONF_PLAYERS}/{cached_parent_id}":
-                return {"enabled": False, "provider": "sonos"}
-            return default
-
-        mock_mass.config.get = MagicMock(side_effect=_config_get)
-
-        with (
-            patch.object(controller, "_try_link_to_existing_player", return_value=False),
-            patch.object(controller, "_find_matching_universal_player", return_value=None),
-            patch.object(controller, "_create_or_update_universal_player") as mock_create_up,
-        ):
-            await controller._delayed_protocol_evaluation(protocol_player.player_id)
-
-        mock_create_up.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_creates_universal_when_cached_parent_is_enabled_but_offline(
-        self, mock_mass: MagicMock
-    ) -> None:
-        """Sanity check: an enabled-but-unregistered cached parent still falls through."""
-        controller = PlayerController(mock_mass)
-
-        dlna_provider = MockProvider("dlna", mass=mock_mass)
-        protocol_player = MockPlayer(
-            dlna_provider,
-            "dlna_orphan",
-            "Orphan DLNA",
-            player_type=PlayerType.PROTOCOL,
-        )
-        protocol_player.set_initialized()
-        controller._players = {protocol_player.player_id: protocol_player}
-
-        cached_parent_id = "sonos_offline"
-
-        def _config_get(key: str, default: object = None) -> object:
-            if key.endswith("/protocol_parent_id"):
-                return cached_parent_id
-            if key == f"{CONF_PLAYERS}/{cached_parent_id}":
-                return {"enabled": True, "provider": "sonos"}
-            return default
-
-        mock_mass.config.get = MagicMock(side_effect=_config_get)
-
-        with (
-            patch.object(controller, "_try_link_to_existing_player", return_value=False),
-            patch.object(controller, "_find_matching_universal_player", return_value=None),
-            patch.object(controller, "_create_or_update_universal_player") as mock_create_up,
-            patch.object(
-                controller,
-                "_find_matching_protocol_players",
-                return_value=[protocol_player],
-            ),
-        ):
-            await controller._delayed_protocol_evaluation(protocol_player.player_id)
-
-        mock_create_up.assert_called_once()
-
-
-class TestUniversalPlayerCurrentMedia:
-    """Tests for current_media resolution while an output protocol is active."""
-
-    def test_current_media_surfaces_active_output_protocol(self, mock_mass: MagicMock) -> None:
-        """
-        While outputting via a protocol player, surface that player's raw current_media.
-
-        A sync group mirrors its leader's raw current_media to resolve the active queue
-        item. When the leader is a universal player outputting via AirPlay, returning None
-        here strands the group with a frozen current item (regression guard for grouped
-        AirPlay live-metadata never refreshing).
-        """
-        protocol_provider = MockProvider("airplay", mass=mock_mass)
-        protocol_player = MockPlayer(
-            protocol_provider, "ap_1", "AirPlay", player_type=PlayerType.PROTOCOL
-        )
-        media = PlayerMedia(
-            uri="http://x/flow/sess/queue_1/item_1/ap_1.flac", queue_item_id="item_1"
-        )
-        protocol_player._attr_current_media = media
-
-        universal = _create_universal_player(mock_mass, "up_1", "Universal", ["ap_1"])
-        players = {"up_1": universal, "ap_1": protocol_player}
-        mock_mass.players.get_player = MagicMock(side_effect=lambda pid: players.get(pid))
-
-        # without an active output protocol there is nothing to surface
-        assert universal.current_media is None
-
-        universal.set_active_output_protocol("ap_1")
-        assert universal.current_media is media
-
-    def test_current_media_none_for_native_output(self, mock_mass: MagicMock) -> None:
-        """A native output protocol has no separate protocol player to surface."""
-        universal = _create_universal_player(mock_mass, "up_1", "Universal", [])
-        universal.set_active_output_protocol("native")
-        assert universal.current_media is None
-
-
-class TestSelfReferentialProtocolLinks:
+def test_device_info_of_a_player_keeps_the_identifiers_of_its_own_protocol() -> None:
+    """The identifiers another protocol of the player reports do not replace the native's."""
+    _, mass = _server()
+    player, _ = attach_mock(
+        MockProvider("sonos", mass=mass),
+        "sonos_123",
+        "Sonos Speaker",
+        identifiers={IdentifierType.MAC_ADDRESS: "AA:BB:CC:DD:EE:FF"},
+    )
+    attach_mock(
+        MockProvider("dlna", mass=mass),
+        "dlna_123",
+        "Sonos DLNA",
+        role=ProtocolRole.AUDIO,
+        player=player,
+        identifiers={
+            IdentifierType.MAC_ADDRESS: "11:22:33:44:55:66",
+            IdentifierType.UUID: "uuid:dlna-123",
+        },
+    )
+
+    identifiers = player._device_info.identifiers
+    assert identifiers[IdentifierType.MAC_ADDRESS] == "AA:BB:CC:DD:EE:FF"
+    # what only the other protocol reports is added
+    assert identifiers[IdentifierType.UUID] == "uuid:dlna-123"
+
+
+# The name of a player built from its protocols
+
+
+def _name_of_player_with(*protocols: tuple[str, str]) -> str:
     """
-    Tests for the self-link bug when a Sendspin device changes player type.
+    Return the published name of a player with only the given audio protocols.
 
-    A Sendspin device keeps a stable client_id (the MA player_id) across reflashes.
-    When it first registers as a protocol player it gets wrapped in a universal
-    player that caches that id as one of its protocols. If the device later
-    reconnects as a non-protocol player (e.g. its roles changed to display-only)
-    with the same id, the replace logic could link it to itself, hiding it.
+    :param protocols: The domain of each protocol and the name it reports.
     """
-
-    def test_add_protocol_link_refuses_self(self, mock_mass: MagicMock) -> None:
-        """A player must never become its own protocol parent."""
-        controller = PlayerController(mock_mass)
-        provider = MockProvider("sendspin", mass=mock_mass)
-        player = MockPlayer(provider, "esp_client", "ESP", player_type=PlayerType.PROTOCOL)
-        mock_mass.players = controller
-        controller._players = {"esp_client": player}
-
-        controller._add_protocol_link(player, player, "sendspin")
-
-        assert player.protocol_parent_id is None
-        assert all(
-            link.output_protocol_id != "esp_client" for link in player.linked_output_protocols
+    _, mass = _server()
+    player = None
+    for domain, name in protocols:
+        player, _ = attach_mock(
+            MockProvider(domain, mass=mass),
+            f"{domain}_123456",
+            name,
+            role=ProtocolRole.AUDIO,
+            player=player,
         )
+    assert player is not None
+    player.refresh_state(signal_event=False)
+    return player.name
 
-    def test_type_change_replaces_universal_without_self_link(self, mock_mass: MagicMock) -> None:
-        """Replacing a universal player with the same-id native player must not self-link."""
-        universal = _create_universal_player(
-            mock_mass, "upespclient", "ESP", protocol_player_ids=["esp_client"]
+
+def test_name_of_a_protocol_only_player_prefers_its_cast_name() -> None:
+    """Of the names the protocols of a device report, the Cast name is preferred."""
+    assert (
+        _name_of_player_with(("airplay", "Samsung TV"), ("chromecast", "Living Room Speaker"))
+        == "Living Room Speaker"
+    )
+
+
+def test_name_of_a_protocol_only_player_skips_a_mac_address() -> None:
+    """A name that looks like a MAC address is skipped for a real name of another protocol."""
+    # AirPlay is preferred over DLNA whichever priority applies, so only skipping it helps
+    assert (
+        _name_of_player_with(("airplay", "AA:BB:CC:DD:EE:FF"), ("dlna", "Kitchen Speaker"))
+        == "Kitchen Speaker"
+    )
+
+
+@pytest.mark.parametrize(
+    ("domain", "technical_name"),
+    [("sendspin", "sendspin_device_abc"), ("chromecast", "cc_123456")],
+)
+def test_name_of_a_protocol_only_player_skips_a_technical_id(
+    domain: str, technical_name: str
+) -> None:
+    """A name that looks like a player id is skipped for a real name of another protocol."""
+    assert _name_of_player_with((domain, technical_name), ("dlna", "Bedroom TV")) == "Bedroom TV"
+
+
+def test_name_of_a_player_is_the_name_its_device_reports() -> None:
+    """A usable name its device reports is the name of the player as it is."""
+    _, mass = _server()
+    player, _ = attach_mock(MockProvider("airplay", mass=mass), "ap_123456", "HomePod Mini")
+    player.refresh_state(signal_event=False)
+
+    assert player.name == "HomePod Mini"
+
+
+def test_player_keeps_its_name_while_its_protocols_report_no_usable_one() -> None:
+    """A player whose protocols only report technical names keeps the name it had."""
+    _, mass = _server()
+    player, protocol = attach_mock(
+        MockProvider("squeezelite", mass=mass), "sq_123456", "Kitchen", role=ProtocolRole.AUDIO
+    )
+    player.refresh_state(signal_event=False)
+    assert player.name == "Kitchen"
+
+    protocol._attr_name = "AA:BB:CC:DD:EE:FF"
+    player.refresh_state(signal_event=False)
+
+    assert player.name == "Kitchen"
+    assert all(
+        "AA:BB:CC:DD:EE:FF" not in call.args
+        for call in mass.config.set_player_default_name.call_args_list
+    )
+
+
+# Which player a protocol belongs to when it attaches, on the real controller
+
+
+async def test_identity_of_a_player_keeps_what_its_protocols_that_are_away_reported(
+    scenario: Scenario,
+) -> None:
+    """
+    A player is the device of its protocols also by what a protocol that is away reported.
+
+    What a protocol reported is stored with it, so its domain still counts for the player
+    and a second renderer of its domain on the same host is told apart from it.
+    """
+    chromecast = await scenario.add_provider("chromecast")
+    dlna = await scenario.add_provider("dlna")
+    airplay = await scenario.add_provider("airplay")
+    cast = chromecast.protocol(
+        "cast_tv", "TV", role="audio", identifiers={**KITCHEN, IdentifierType.UUID: "cast-uuid"}
+    )
+    renderer = dlna.protocol(
+        "dlna_tv", "TV", role="audio", identifiers={**KITCHEN, IdentifierType.UUID: "dlna-udn"}
+    )
+    audio = airplay.protocol("ap_tv", "TV", role="audio", identifiers=KITCHEN)
+    for protocol in (cast, renderer, audio):
+        await scenario.register(protocol)
+    player_id = scenario.single_player(cast, renderer, audio).player_id
+    await scenario.unregister(renderer)
+    await scenario.unregister(audio)
+
+    parts = scenario.mass.players._identity_parts(player_id)
+
+    assert {domain for part in parts for domain in part.domains} == {
+        "chromecast",
+        "dlna",
+        "airplay",
+    }
+    # without its address, which another device can have while this one is away
+    stored_identifiers = {
+        (IdentifierType.MAC_ADDRESS, KITCHEN[IdentifierType.MAC_ADDRESS]),
+        (IdentifierType.UUID, "dlna-udn"),
+    }
+    assert (
+        DeviceIdentity(
+            identifiers=frozenset(stored_identifiers),
+            domains=frozenset({"dlna"}),
+            native=False,
         )
-        display_provider = MockProvider("sendspin", mass=mock_mass)
-        display_player = MockPlayer(
-            display_provider, "esp_client", "ESP", player_type=PlayerType.DISPLAY
+        in parts
+    )
+
+    # another renderer on the host of the TV, while the TV's own renderer is away
+    other = dlna.protocol(
+        "dlna_other",
+        "Other renderer on the TV",
+        role="audio",
+        identifiers={**KITCHEN, IdentifierType.UUID: "other-udn"},
+    )
+    await scenario.register(other)
+    await scenario.advance(15)
+    await scenario.idle()
+
+    assert scenario.player_of(other) not in (None, player_id)
+    assert scenario.player_of(cast) == player_id
+
+
+async def test_minted_player_id_is_free_as_a_player_and_as_a_config(scenario: Scenario) -> None:
+    """A minted id is never one that is already taken, by a live player or by a config."""
+    sonos = await scenario.add_provider("sonos")
+    sendspin = await scenario.add_provider("sendspin")
+    # a live player without a stored config: a session whose own id has the minted shape
+    session = sendspin.protocol("pl0a0a0a0a0a0a", "Web Browser", session_only=True)
+    await scenario.register(session)
+    assert scenario.player_of(session) == "pl0a0a0a0a0a0a"
+    assert scenario.mass.config.get(f"{CONF_PLAYERS}/pl0a0a0a0a0a0a") is None
+    # a disabled player has a stored config and no live player
+    stored = sonos.protocol("RINCON_DEN", "Den", identifiers=DEN)
+    await scenario.register(stored)
+    stored_id = scenario.single_player(stored).player_id
+    await scenario.disable(stored_id)
+    assert scenario.mass.players.get_player(stored_id) is None
+    candidates = iter(["0a0a0a0a0a0a", stored_id.removeprefix("pl"), "0123456789ab"])
+    token_hex = secrets.token_hex
+
+    def _token_hex(nbytes: int | None = None) -> str:
+        return next(candidates) if nbytes == 6 else token_hex(nbytes)
+
+    study = sonos.protocol("RINCON_STUDY", "Study", identifiers=STUDY)
+    with patch.object(secrets, "token_hex", _token_hex):
+        await scenario.register(study)
+
+    assert scenario.player_of(study) == "pl0123456789ab"
+
+
+async def test_new_devices_get_distinct_minted_ids_in_creation_order(scenario: Scenario) -> None:
+    """
+    Devices that are new each get a minted id of their own, and their creation moment.
+
+    The creation moments order the players also when they are created back to back, for
+    a later merge of two of them to keep the older one.
+    """
+    sonos = await scenario.add_provider("sonos")
+    first = sonos.protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
+    second = sonos.protocol("RINCON_DEN", "Den", identifiers=DEN)
+
+    await scenario.register(first)
+    await scenario.register(second)
+
+    player_ids = [scenario.player_of(first), scenario.player_of(second)]
+    assert all(player_id and re.fullmatch(r"pl[0-9a-f]{12}", player_id) for player_id in player_ids)
+    assert len(set(player_ids)) == 2
+    created = [
+        scenario.mass.config.get(f"{CONF_PLAYERS}/{player_id}/values/{CONF_CREATED_AT}")
+        for player_id in player_ids
+    ]
+    assert all(isinstance(value, int) for value in created)
+    assert created[0] < created[1]
+
+
+async def test_protocol_only_player_keeps_its_id_when_its_device_returns_with_other_identifiers(
+    scenario: Scenario,
+) -> None:
+    """
+    A device returns to its player by what is stored, whatever identifiers it reports then.
+
+    Regression test for music-assistant/support#5888: the id of a player of protocols was
+    derived from whichever identifiers were known when it was created, so a device that
+    came back with other identifiers got another id, which orphaned the entities API
+    consumers (such as the Home Assistant integration) bind to it.
+    """
+    airplay = await scenario.add_provider("airplay")
+    # at first only its address is known
+    speaker = airplay.protocol("ap_1", "Living Room", role="audio", identifiers=KITCHEN_ADDRESS)
+    await scenario.register(speaker)
+    await scenario.advance(15)
+    player_id = scenario.single_player(speaker).player_id
+    scenario.set_present("ap_1", False)
+    await scenario.restart()
+
+    # it comes back with only a UUID to identify it by
+    returned = scenario.provider("airplay").protocol(
+        "ap_1",
+        "Living Room",
+        role="audio",
+        identifiers={IdentifierType.UUID: "12345678-1234-1234-1234-123456789abc"},
+    )
+    await scenario.register(returned)
+
+    assert scenario.player_of(returned) == player_id
+    assert _edge(scenario, "ap_1") == player_id
+    assert [player.player_id for player in scenario.visible_players()] == [player_id]
+
+
+@pytest.mark.parametrize("player_state", ["offline", "disabled"])
+async def test_protocol_stored_for_a_player_attaches_to_it_without_waiting(
+    scenario: Scenario, player_state: str
+) -> None:
+    """
+    A protocol that comes back goes to its stored player at once, not after a wait.
+
+    The player exists from its config while none of its protocols is attached. A disabled
+    player gets no protocol and no player is created for the protocol either.
+    """
+    sonos = await scenario.add_provider("sonos")
+    airplay = await scenario.add_provider("airplay")
+    native = sonos.protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
+    audio = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN_ADDRESS)
+    await scenario.register(native)
+    await scenario.register(audio)
+    player_id = scenario.single_player(native, audio).player_id
+    if player_state == "disabled":
+        await scenario.disable(player_id)
+    for protocol_id in ("RINCON_KITCHEN", "ap_kitchen"):
+        scenario.set_present(protocol_id, False)
+    await scenario.restart()
+    scenario.clear_events()
+
+    # it now reports nothing that ties it to its device: matched, it would wait and get a
+    # player of its own
+    returned = scenario.provider("airplay").protocol(
+        "ap_kitchen",
+        "Kitchen",
+        role="audio",
+        identifiers={IdentifierType.IP_ADDRESS: "192.168.1.77"},
+    )
+    await scenario.register(returned)
+
+    if player_state == "offline":
+        assert scenario.player_of(returned) == player_id
+        assert [player.player_id for player in scenario.visible_players()] == [player_id]
+        return
+    # it does not wait for its device either: the provider just keeps the object
+    assert scenario.mass.players.get_protocol("ap_kitchen") is None
+    await scenario.advance(15)
+    await scenario.idle()
+    assert scenario.player_of(returned) is None
+    assert scenario.visible_players() == []
+    assert _edge(scenario, "ap_kitchen") == player_id
+    assert scenario.events(*PLAYER_EVENTS) == []
+
+
+async def test_protocol_stored_for_a_player_is_not_claimed_by_another_matching_player(
+    scenario: Scenario,
+) -> None:
+    """A protocol returns to its stored player, also when another player shares its identifiers."""
+    sonos = await scenario.add_provider("sonos")
+    heos = await scenario.add_provider("heos")
+    airplay = await scenario.add_provider("airplay")
+    other = heos.protocol("heos_receiver", "Other Receiver", identifiers=DEN)
+    await scenario.register(other)
+    other_id = scenario.player_of(other)
+    native = sonos.protocol("RINCON_KITCHEN", "Speaker", identifiers=KITCHEN)
+    audio = airplay.protocol("ap_shared", "Speaker", role="audio", identifiers=KITCHEN)
+    await scenario.register(native)
+    await scenario.register(audio)
+    player_id = scenario.single_player(native, audio).player_id
+    assert other_id not in (None, player_id)
+    # the other device turns out to report an identifier of the speaker
+    await scenario.report(other, identifiers=KITCHEN)
+    for protocol_id in ("RINCON_KITCHEN", "ap_shared"):
+        scenario.set_present(protocol_id, False)
+    await scenario.restart()
+
+    # the other player is the first to match, and it is back before the speaker's protocols
+    assert scenario.player_of(scenario.protocol("heos_receiver")) == other_id
+    await scenario.register(scenario.protocol("ap_shared"))
+    await scenario.register(scenario.protocol("RINCON_KITCHEN"))
+    await scenario.idle()
+
+    assert scenario.player_of(scenario.protocol("ap_shared")) == player_id
+    assert scenario.player_of(scenario.protocol("RINCON_KITCHEN")) == player_id
+    state = scenario.player(other_id)
+    assert state is not None
+    assert [protocol.protocol_id for protocol in state.protocols] == ["heos_receiver"]
+
+
+async def test_protocol_stored_for_a_player_that_is_gone_is_matched_again(
+    scenario: Scenario,
+) -> None:
+    """A protocol stored for a player that no longer exists is matched by its identifiers."""
+    heos = await scenario.add_provider("heos")
+    airplay = await scenario.add_provider("airplay")
+    receiver = heos.protocol("heos_receiver", "Receiver", identifiers=KITCHEN)
+    await scenario.register(receiver)
+    receiver_id = scenario.player_of(receiver)
+    scenario.mass.config.create_protocol_record(
+        "ap_shared",
+        provider=airplay.instance_id,
+        player_id="pl000000000000",
+        role=ProtocolRole.AUDIO,
+        default_name="Speaker",
+    )
+
+    audio = airplay.protocol("ap_shared", "Speaker", role="audio", identifiers=KITCHEN)
+    await scenario.register(audio)
+
+    assert scenario.player_of(audio) == receiver_id
+    assert _edge(scenario, "ap_shared") == receiver_id
+
+
+@pytest.mark.parametrize("first_available", [True, False], ids=["available", "unavailable"])
+async def test_protocol_of_a_domain_its_player_has_gets_a_player_of_its_own(
+    scenario: Scenario, first_available: bool
+) -> None:
+    """
+    A player holds one protocol per domain; the protocols of other domains share it.
+
+    A second protocol of a domain the player has attached, also while that one is
+    unavailable, becomes a player of its own, and both are stored with their player.
+    """
+    sonos = await scenario.add_provider("sonos")
+    airplay = await scenario.add_provider("airplay")
+    dlna = await scenario.add_provider("dlna")
+    chromecast = await scenario.add_provider("chromecast")
+    native = sonos.protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
+    first = airplay.protocol("ap_1", "AirPlay 1", role="audio", identifiers=KITCHEN)
+    renderer = dlna.protocol("dlna_1", "DLNA", role="audio", identifiers=KITCHEN)
+    cast = chromecast.protocol("cast_1", "Cast", role="audio", identifiers=KITCHEN)
+    for protocol in (native, first, renderer, cast):
+        await scenario.register(protocol)
+    player_id = scenario.single_player(native, first, renderer, cast).player_id
+    if not first_available:
+        await scenario.report(first, available=False)
+
+    second = airplay.protocol("ap_2", "AirPlay 2", role="audio", identifiers=KITCHEN)
+    await scenario.register(second)
+    await scenario.idle()
+
+    second_id = scenario.player_of(second)
+    assert second_id not in (None, player_id)
+    assert scenario.player_of(first) == player_id
+    assert (_edge(scenario, "ap_1"), _edge(scenario, "ap_2")) == (player_id, second_id)
+    state = scenario.player(player_id)
+    assert state is not None
+    assert {protocol.protocol_id for protocol in state.protocols} == {
+        "RINCON_KITCHEN",
+        "ap_1",
+        "dlna_1",
+        "cast_1",
+    }
+
+
+async def test_waiting_protocols_of_one_domain_become_a_player_each(scenario: Scenario) -> None:
+    """Protocols that wait together get one player per domain: one of each on the first."""
+    airplay = await scenario.add_provider("airplay")
+    dlna = await scenario.add_provider("dlna")
+    first = airplay.protocol("ap_1", "Zone 1", role="audio", identifiers=KITCHEN_ADDRESS)
+    second = airplay.protocol("ap_2", "Zone 2", role="audio", identifiers=KITCHEN_ADDRESS)
+    renderer = dlna.protocol("dlna_1", "Zone 1", role="audio", identifiers=KITCHEN_ADDRESS)
+    for protocol in (first, second, renderer):
+        await scenario.register(protocol)
+
+    await scenario.advance(15)
+    await scenario.idle()
+
+    assert None not in {scenario.player_of(protocol) for protocol in (first, second, renderer)}
+    assert scenario.player_of(first) == scenario.player_of(renderer)
+    assert scenario.player_of(second) != scenario.player_of(first)
+    assert _edge(scenario, "ap_2") == scenario.player_of(second)
+    assert len(scenario.visible_players()) == 2
+
+
+async def test_protocol_stored_for_a_player_with_a_protocol_of_its_domain_gets_a_player_of_its_own(
+    scenario: Scenario,
+) -> None:
+    """A stored player that has an attached protocol of the domain is no place for another."""
+    sonos = await scenario.add_provider("sonos")
+    airplay = await scenario.add_provider("airplay")
+    native = sonos.protocol("RINCON_KITCHEN", "Kitchen", identifiers=KITCHEN)
+    first = airplay.protocol("ap_1", "AirPlay 1", role="audio", identifiers=KITCHEN)
+    await scenario.register(native)
+    await scenario.register(first)
+    player_id = scenario.single_player(native, first).player_id
+    # a second AirPlay protocol stored for the same player, from an earlier session
+    scenario.mass.config.create_protocol_record(
+        "ap_2",
+        provider=airplay.instance_id,
+        player_id=player_id,
+        role=ProtocolRole.AUDIO,
+        default_name="AirPlay 2",
+    )
+
+    second = airplay.protocol("ap_2", "AirPlay 2", role="audio", identifiers=KITCHEN)
+    await scenario.register(second)
+    await scenario.idle()
+
+    second_id = scenario.player_of(second)
+    assert second_id not in (None, player_id)
+    assert _edge(scenario, "ap_2") == second_id
+    assert scenario.player_of(first) == player_id
+
+
+@pytest.mark.parametrize(
+    ("domain", "role", "macs"),
+    [
+        pytest.param(
+            "squeezelite",
+            "audio",
+            ("B8:27:EB:00:00:01", "B8:27:EB:00:00:02", "B8:27:EB:00:00:03"),
+            id="own_macs",
+        ),
+        pytest.param(
+            "squeezelite",
+            "native",
+            ("B8:27:EB:00:00:01", "B8:27:EB:00:00:02", "B8:27:EB:00:00:03"),
+            id="own_macs_native",
+        ),
+        # shairport-sync instances on one host, each with a locally administered MAC
+        pytest.param(
+            "airplay",
+            "audio",
+            ("02:A8:2C:F9:60:25", "5A:B3:58:62:EC:6C", "6E:11:22:33:44:55"),
+            id="locally_administered_macs",
+        ),
+    ],
+)
+async def test_receivers_of_one_domain_on_one_host_are_one_player_each(
+    scenario: Scenario, domain: str, role: Any, macs: tuple[str, ...]
+) -> None:
+    """
+    Receivers of one protocol on one host, sharing its IP address, stay a player each.
+
+    Also across a restart, each keeps its own player. Regression test for
+    https://github.com/music-assistant/support/issues/5266: three squeezelite instances
+    on one VM were combined into one player.
+    """
+    provider = await scenario.add_provider(domain)
+    receivers = [
+        provider.protocol(
+            f"{domain}_zone_{index}",
+            f"Zone {index}",
+            role=role,
+            identifiers={
+                IdentifierType.MAC_ADDRESS: mac,
+                IdentifierType.IP_ADDRESS: "192.168.1.50",
+            },
         )
+        for index, mac in enumerate(macs, start=1)
+    ]
+    for receiver in receivers:
+        await scenario.register(receiver)
+    await scenario.advance(15)
+    await scenario.idle()
+    player_ids = [scenario.player_of(receiver) for receiver in receivers]
+    assert None not in player_ids
+    assert len(set(player_ids)) == 3
 
-        store: dict[str, Any] = {"players/esp_client": {"enabled": True}}
-        mock_mass.config.get.side_effect = lambda key, default=None: store.get(key, default)
-        mock_mass.config.set.side_effect = lambda key, value: store.__setitem__(key, value)
-        mock_mass.create_task = MagicMock()
-        mock_mass.players = controller = PlayerController(mock_mass)
-        controller._players = {"upespclient": universal, "esp_client": display_player}
+    await scenario.restart()
+    await scenario.advance(15)
+    await scenario.idle()
 
-        controller._check_replace_universal_player(display_player)
+    assert [scenario.player_of(scenario.protocol(r.protocol_id)) for r in receivers] == player_ids
+    assert len(scenario.visible_players()) == 3
 
-        assert display_player.protocol_parent_id is None
-        assert store.get("players/esp_client/values/protocol_parent_id") != "esp_client"
-        assert "esp_client" not in store.get("players/esp_client/values/linked_protocol_ids", [])
 
-    async def test_migrate_clears_persisted_self_referential_link(self) -> None:
-        """Config migration scrubs a self-referential link left by an older version."""
-        config = ConfigController.__new__(ConfigController)
-        config._data = {
-            CONF_PLAYERS: {
-                "esp_client": {
-                    "provider": "sendspin",
-                    "player_id": "esp_client",
-                    "values": {
-                        "protocol_parent_id": "esp_client",
-                        "linked_protocol_ids": ["esp_client"],
-                    },
-                }
-            }
-        }
-        with patch.object(config, "_async_save", AsyncMock()):
-            await config._migrate()
+@pytest.mark.parametrize("domain_slot", ["free", "taken"])
+async def test_protocol_that_shares_an_identifier_with_another_protocol_of_a_player_joins_it(
+    scenario: Scenario, domain_slot: str
+) -> None:
+    """
+    A protocol joins a player through what another protocol of the player reports.
 
-        values = config._data[CONF_PLAYERS]["esp_client"]["values"]
-        assert values["protocol_parent_id"] is None
-        assert "esp_client" not in values["linked_protocol_ids"]
+    The native protocol of the device reports nothing that ties it to the new protocol,
+    the AirPlay protocol on the same player does. A player that has the domain of the new
+    protocol attached already is no place for it.
+    """
+    heos = await scenario.add_provider("heos")
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    # the native protocol reports no identifiers at all
+    native = heos.protocol("2140037800", "Receiver")
+    await scenario.register(native)
+    player_id = scenario.single_player(native).player_id
+    denon = {
+        IdentifierType.MAC_ADDRESS: "00:06:78:74:7B:16",
+        IdentifierType.AIRPLAY_ID: "ap000678747b16",
+    }
+    for protocol_id in ("ap000678747b16", "sendspin_client"):
+        scenario.mass.config.create_protocol_record(
+            protocol_id,
+            provider=(airplay if protocol_id.startswith("ap") else sendspin).instance_id,
+            player_id=player_id,
+            role=ProtocolRole.AUDIO,
+            default_name="Receiver",
+        )
+    await scenario.register(
+        airplay.protocol("ap000678747b16", "Receiver", role="audio", identifiers=denon)
+    )
+    if domain_slot == "taken":
+        client = sendspin.protocol("sendspin_client", "Receiver", role="audio")
+        await scenario.register(client)
+        assert scenario.player_of(client) == player_id
+
+    bridge = sendspin.protocol("spb_000678747b16", "Receiver", role="audio", identifiers=denon)
+    await scenario.register(bridge)
+    await scenario.idle()
+
+    if domain_slot == "free":
+        assert scenario.player_of(bridge) == player_id
+    else:
+        assert scenario.player_of(bridge) not in (None, player_id)
+
+
+@pytest.mark.parametrize("role", ["native", "control"])
+async def test_native_protocol_joins_the_player_its_audio_protocols_have(
+    scenario: Scenario, role: Role
+) -> None:
+    """
+    The protocol that stands for a device joins the player of its audio protocols.
+
+    The player keeps its id, its name and its settings: nothing is moved or removed.
+    """
+    airplay = await scenario.add_provider("airplay")
+    dlna = await scenario.add_provider("dlna")
+    wiim = await scenario.add_provider("wiim")
+    audio = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    renderer = dlna.protocol("dlna_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    await scenario.register(audio)
+    await scenario.register(renderer)
+    player_id = scenario.single_player(audio, renderer).player_id
+    await scenario.configure_player(player_id, name="Living Room TV", **{CONF_HIDE_IN_UI: True})
+    scenario.clear_events()
+
+    native = wiim.protocol("wiim_kitchen", "Kitchen", role=role, identifiers=KITCHEN)
+    await scenario.register(native)
+    await scenario.idle()
+
+    assert scenario.player_of(native) == player_id
+    assert scenario.players_carrying(native, audio, renderer) == [scenario.single_player(native)]
+    assert scenario.single_player(native).player_id == player_id
+    state = scenario.player(player_id)
+    assert state is not None
+    assert state.name == "Living Room TV"
+    assert state.hide_in_ui is True
+    assert state.provider == wiim.instance_id
+    assert scenario.events(*PLAYER_EVENTS) == []
+
+    # the join is stored: after a restart the same player carries all three again
+    await scenario.restart()
+    await scenario.idle()
+
+    carried = [
+        scenario.protocol(protocol_id)
+        for protocol_id in ("wiim_kitchen", "ap_kitchen", "dlna_kitchen")
+    ]
+    assert scenario.single_player(*carried).player_id == player_id
+    state = scenario.player(player_id)
+    assert state is not None
+    assert state.name == "Living Room TV"
+    assert state.hide_in_ui is True
+
+
+async def test_audio_protocol_never_joins_a_group_player(scenario: Scenario) -> None:
+    """A group player has no place for an audio protocol, even one that shares its identifiers."""
+    chromecast = await scenario.add_provider("chromecast")
+    airplay = await scenario.add_provider("airplay")
+    group = chromecast.protocol("cast_group", "Speaker Group", identifiers=KITCHEN)
+    group._set_reported(type=PlayerType.GROUP)
+    await scenario.register(group)
+    group_id = scenario.player_of(group)
+    assert group_id is not None
+
+    audio = airplay.protocol("ap_kitchen", "Kitchen", role="audio", identifiers=KITCHEN)
+    await scenario.register(audio)
+    await scenario.idle()
+
+    assert scenario.player_of(audio) not in (None, group_id)
+
+
+@pytest.mark.parametrize("returned_first", [True, False], ids=["returned_first", "new_first"])
+async def test_restored_player_is_recognised_by_what_its_protocols_reported(
+    scenario: Scenario, returned_first: bool
+) -> None:
+    """
+    After a restart a new protocol of a device finds its player, before or after the others.
+
+    Before the protocols of the player return, what they stored identifies the player.
+    """
+    airplay = await scenario.add_provider("airplay")
+    await scenario.add_provider("sendspin")
+    known = airplay.protocol("ap_tv", "Apple TV", role="audio", identifiers=KITCHEN)
+    await scenario.register(known)
+    player_id = scenario.single_player(known).player_id
+    scenario.set_present("ap_tv", False)
+    await scenario.restart()
+
+    scenario.provider("sendspin").protocol(
+        "sendspin_tv", "Apple TV", role="audio", identifiers=KITCHEN
+    )
+    order = ["ap_tv", "sendspin_tv"] if returned_first else ["sendspin_tv", "ap_tv"]
+    for protocol_id in order:
+        await scenario.register(scenario.protocol(protocol_id))
+    await scenario.idle()
+
+    assert scenario.player_of(scenario.protocol("ap_tv")) == player_id
+    assert scenario.player_of(scenario.protocol("sendspin_tv")) == player_id
+    state = scenario.player(player_id)
+    assert state is not None
+    assert (
+        state.device_info.identifiers[IdentifierType.MAC_ADDRESS]
+        == KITCHEN[IdentifierType.MAC_ADDRESS]
+    )
+
+
+# Protocols that ride on another protocol
+
+
+async def test_derived_protocol_attaches_to_the_player_of_the_protocol_it_rides_on(
+    scenario: Scenario,
+) -> None:
+    """A derived protocol without identifiers joins the player of its base, as derived from it."""
+    heos = await scenario.add_provider("heos")
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    native = heos.protocol("native_1", "AVR", identifiers=KITCHEN)
+    base = airplay.protocol("ap_1", "AVR AirPlay", role="audio", identifiers=KITCHEN)
+    await scenario.register(native)
+    await scenario.register(base)
+    player_id = scenario.single_player(native, base).player_id
+
+    # the derived protocol has NO identifiers: the edge alone must resolve it
+    bridge = sendspin.protocol("spb_1", "Bridge", role="audio", underlying_protocol_id="ap_1")
+    await scenario.register(bridge)
+
+    assert scenario.player_of(bridge) == player_id
+    player = scenario.mass.players.get_player(player_id)
+    assert player is not None
+    # the derived output carries its base output, the other output does not
+    outputs = {output.output_protocol_id: output for output in player._output_protocols}
+    assert outputs["spb_1"].derived_from == "ap_1"
+    assert outputs["ap_1"].derived_from is None
+
+
+async def test_derived_protocol_riding_on_the_own_protocol_rides_on_the_native_output(
+    scenario: Scenario,
+) -> None:
+    """A protocol derived from the own protocol of its player is derived from its native output."""
+    sonos = await scenario.add_provider("sonos")
+    sendspin = await scenario.add_provider("sendspin")
+    native = sonos.protocol("RINCON_KITCHEN", "Dummy Output", identifiers=KITCHEN)
+    await scenario.register(native)
+    player_id = scenario.single_player(native).player_id
+
+    bridge = sendspin.protocol(
+        "spb_1", "Bridge", role="audio", underlying_protocol_id="RINCON_KITCHEN"
+    )
+    await scenario.register(bridge)
+
+    assert scenario.player_of(bridge) == player_id
+    player = scenario.mass.players.get_player(player_id)
+    assert player is not None
+    outputs = {output.output_protocol_id: output for output in player._output_protocols}
+    assert outputs["spb_1"].derived_from == "native"
+
+
+async def _bridges_of_one_domain(scenario: Scenario) -> tuple[str, Any, Any]:
+    """
+    Return a player with an AirPlay and a Cast protocol, each with a Sendspin bridge on it.
+
+    The bridge on the Cast protocol attaches first, so the one on AirPlay finds the
+    Sendspin domain of the player taken.
+    """
+    wiim = await scenario.add_provider("wiim")
+    airplay = await scenario.add_provider("airplay")
+    chromecast = await scenario.add_provider("chromecast")
+    sendspin = await scenario.add_provider("sendspin")
+    native = wiim.protocol("native_1", "WiiM", identifiers=KITCHEN)
+    base_ap = airplay.protocol("ap_1", "WiiM AirPlay", role="audio", identifiers=KITCHEN)
+    base_cast = chromecast.protocol("cast_1", "WiiM Cast", role="audio", identifiers=KITCHEN)
+    for protocol in (native, base_ap, base_cast):
+        await scenario.register(protocol)
+    player_id = scenario.single_player(native, base_ap, base_cast).player_id
+    bridge_cast = sendspin.protocol(
+        "spb_cast", "Bridge", role="audio", underlying_protocol_id="cast_1"
+    )
+    bridge_ap = sendspin.protocol("spb_ap", "Bridge", role="audio", underlying_protocol_id="ap_1")
+    await scenario.register(bridge_cast)
+    await scenario.register(bridge_ap)
+    return player_id, bridge_cast, bridge_ap
+
+
+async def test_derived_protocol_waits_while_its_player_has_a_protocol_of_its_domain(
+    scenario: Scenario,
+) -> None:
+    """A derived protocol gets no player while that of its base has its domain attached."""
+    player_id, bridge_cast, bridge_ap = await _bridges_of_one_domain(scenario)
+    await scenario.advance(60)
+
+    assert scenario.player_of(bridge_cast) == player_id
+    assert scenario.player_of(bridge_ap) is None
+    assert len(scenario.visible_players()) == 1
+
+
+@pytest.mark.parametrize("detached_first", [False, True], ids=["removed", "removed_while_away"])
+async def test_waiting_derived_protocol_attaches_once_its_domain_is_free(
+    scenario: Scenario, detached_first: bool
+) -> None:
+    """
+    A derived protocol that waits for the domain of its player attaches once that is free.
+
+    A device's bridges register in no fixed order, so a bridge that is removed right after
+    start can hold the domain while the bridge that stays registers.
+    """
+    player_id, bridge_cast, bridge_ap = await _bridges_of_one_domain(scenario)
+    if detached_first:
+        await scenario.unregister(bridge_cast)
+
+    await scenario.mass.players.remove_protocol("spb_cast")
+    await scenario.idle()
+
+    assert scenario.player_of(bridge_ap) == player_id
+
+
+async def test_derived_edge_is_stored_with_the_protocol(scenario: Scenario) -> None:
+    """The protocol a derived protocol rides on is stored with it, and cleared when revoked."""
+    airplay = await scenario.add_provider("airplay")
+    sendspin = await scenario.add_provider("sendspin")
+    base = airplay.protocol("ap_1", "Kitchen", role="audio", identifiers=KITCHEN)
+    await scenario.register(base)
+    bridge = sendspin.protocol("spb_1", "Bridge", role="audio", underlying_protocol_id="ap_1")
+    await scenario.register(bridge)
+    config = scenario.mass.config
+
+    # derived protocol: the edge is stored
+    assert config.get_protocol_value("spb_1", CONF_UNDERLYING_PLAYER_ID) == "ap_1"
+    # a protocol that rides on nothing stores no edge at all
+    assert CONF_UNDERLYING_PLAYER_ID not in (config.get_protocol_record("ap_1") or {})["values"]
+
+    # edge revoked (e.g. a bridge client turned web player): the stored value is cleared
+    bridge._set_reported(underlying_protocol_id=None)
+    await scenario.register(bridge)
+
+    assert config.get_protocol_value("spb_1", CONF_UNDERLYING_PLAYER_ID) is None
+
+
+async def test_derived_protocol_of_a_player_without_a_config_stores_nothing(
+    scenario: Scenario,
+) -> None:
+    """A derived protocol of a player that only exists while connected leaves no config."""
+    sendspin = await scenario.add_provider("sendspin")
+    airplay = await scenario.add_provider("airplay")
+    browser = sendspin.protocol("sendspin_web_1", "Web Browser", session_only=True)
+    await scenario.register(browser)
+    bridge = airplay.protocol(
+        "ap_web_1", "Bridge", role="audio", underlying_protocol_id="sendspin_web_1"
+    )
+
+    await scenario.register(bridge)
+
+    assert scenario.player_of(bridge) == "sendspin_web_1"
+    assert scenario.mass.config.get_protocol_record("ap_web_1") is None
+    assert scenario.mass.config.get(CONF_PLAYER_PROTOCOLS, {}) == {}
+    assert scenario.mass.config.get(CONF_PLAYERS, {}) == {}

@@ -9,10 +9,10 @@ and listens for player commands.
 
 import json
 import logging
+import os
 import socket
 import sys
 import threading
-import urllib.parse
 from collections.abc import Callable
 from contextlib import suppress
 from time import sleep
@@ -79,6 +79,9 @@ class MusicAssistantControl:
         logger.info("Shutdown requested by server")
         self.stop()
         self._shutdown_event.set()
+        # force exit; the main thread is blocked in sys.stdin.readline()
+        sys.stdout.flush()
+        os._exit(0)
 
     def handle_snapcast_request(self, request: dict[str, Any]) -> None:
         """Handle (JSON RPC) message from Snapcast."""
@@ -100,11 +103,12 @@ class MusicAssistantControl:
                     "id": id,
                 }
             )
+            return
 
         if cmd == "Control":
             command = request["params"]["command"]
             params = request["params"].get("params", {})
-            logger.debug(f"Control command: {command}, params: {params}")
+            logger.debug("Control command: %s, params: %s", command, params)
             if command == "next":
                 self.send_request("player_queues/next", queue_id=queue_id)
             elif command == "previous":
@@ -125,7 +129,7 @@ class MusicAssistantControl:
                 self.send_request("player_queues/skip", queue_id=queue_id, seconds=seek_offset)
         elif cmd == "SetProperty":
             properties = request["params"]
-            logger.debug(f"SetProperty: {properties}")
+            logger.debug("SetProperty: %s", properties)
             if "shuffle" in properties:
                 self.send_request(
                     "player_queues/shuffle",
@@ -139,10 +143,6 @@ class MusicAssistantControl:
                     queue_id=queue_id,
                     repeat_mode=LOOP_STATUS_MAP_REVERSE[value],
                 )
-            # if "volume" in properties:
-            #     self.send_request("core.mixer.set_volume", {"volume": int(properties["volume"])})
-            # if "mute" in properties:
-            #     self.send_request("core.mixer.set_mute", {"mute": properties["mute"]})
         elif cmd == "GetProperties":
 
             def handle_result(result: dict[str, Any]) -> None:
@@ -189,8 +189,8 @@ class MusicAssistantControl:
         while not self._stopped:
             try:
                 self._connect_and_read()
-            except (Exception, KeyboardInterrupt) as e:
-                logger.info(f"Exception in socket loop: {e!s}")
+            except (Exception, KeyboardInterrupt) as e:  # noqa: BLE001 - the socket loop must keep running
+                logger.info("Exception in socket loop: %s", e)
                 if not self._stopped:
                     sleep(2)
 
@@ -221,7 +221,7 @@ class MusicAssistantControl:
                 except TimeoutError:
                     continue
                 except OSError as e:
-                    logger.error(f"Socket error: {e}")
+                    logger.error("Socket error: %s", e)
                     break
         finally:
             if self._socket:
@@ -234,10 +234,10 @@ class MusicAssistantControl:
         try:
             data = json.loads(message)
         except json.JSONDecodeError as e:
-            logger.error(f"Invalid JSON: {e}")
+            logger.error("Invalid JSON: %s", e)
             return
 
-        if data.get("command") == "shutdown":
+        if data.get("event") == "shutdown":
             self.shutdown()
             return
 
@@ -280,14 +280,12 @@ class MusicAssistantControl:
         }
         image_url: str | None = None
         if current_queue_item and (media_item := current_queue_item.get("media_item")):
-            if image_path := current_queue_item.get("image", {}).get("path"):
-                image_path_encoded = urllib.parse.quote_plus(image_path)
+            if proxy_id := current_queue_item.get("image", {}).get("proxy_id"):
                 image_url = (
                     # we prefer the streamserver for the imageproxy because it is enabled by default
                     # where the api server is by default protected
-                    f"http://{format_ip_for_url(self.streamserver_ip)}:{self.streamserver_port}/imageproxy?path={image_path_encoded}"
-                    f"&provider={current_queue_item['image']['provider']}"
-                    "&size=512"
+                    f"http://{format_ip_for_url(self.streamserver_ip)}:{self.streamserver_port}"
+                    f"/imageproxy/{proxy_id}?size=512"
                 )
             properties["metadata"] = {
                 "trackId": media_item["uri"],
@@ -333,7 +331,7 @@ class MusicAssistantControl:
             data = json.dumps(command_msg) + "\n"
             self._socket.sendall(data.encode())
         except OSError as e:
-            logger.error(f"Failed to send request: {e}")
+            logger.error("Failed to send request: %s", e)
             self._request_callbacks.pop(msg_id, None)
 
 
@@ -385,14 +383,25 @@ if __name__ == "__main__":
             line = sys.stdin.readline()
             if not line:  # EOF
                 break
+            request: Any = None
             try:
-                ctrl.handle_snapcast_request(json.loads(line))
-            except Exception as e:
+                request = json.loads(line)
+                ctrl.handle_snapcast_request(request)
+            except json.JSONDecodeError as e:
                 send(
                     {
                         "jsonrpc": "2.0",
                         "error": {"code": -32700, "message": "Parse error", "data": str(e)},
-                        "id": id,
+                        "id": None,
+                    }
+                )
+            except (KeyError, TypeError, AttributeError, ValueError) as e:
+                # malformed request (e.g. missing params), reply instead of dying
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "error": {"code": -32603, "message": "Internal error", "data": str(e)},
+                        "id": request.get("id") if isinstance(request, dict) else None,
                     }
                 )
     finally:

@@ -17,11 +17,18 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, NonCallableMagicMock, patch
 
 import pytest
-from zeroconf.asyncio import AsyncZeroconf
+from zeroconf.asyncio import AsyncServiceBrowser, AsyncZeroconf
 
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.player import Player
+from music_assistant.testing import (
+    adopt_bound_sendspin_port,
+    suppress_auto_loaded_providers,
+    suppress_initial_library_sync,
+    use_ephemeral_server_ports,
+    wait_for_boot_to_settle,
+)
 
 NUM_DEMO_PLAYERS = 3
 
@@ -38,11 +45,13 @@ async def wait_for(predicate: Callable[[], bool], timeout: float = 25.0) -> bool
 
 
 def demo_players(mass: MusicAssistant) -> list[Player]:
-    """Return the registered demo players, sorted by id."""
-    return sorted(
-        (p for p in mass.players if p.player_id.startswith("demo_")),
-        key=lambda p: p.player_id,
-    )
+    """Return the players of the demo devices, sorted by the id of their device."""
+    players = {
+        protocol.protocol_id: protocol.player
+        for protocol in mass.players.iter_protocols()
+        if protocol.provider.domain == "_demo_player_provider" and protocol.player is not None
+    }
+    return [players[protocol_id] for protocol_id in sorted(players)]
 
 
 async def group_players(mass: MusicAssistant, leader: Player, members: list[Player]) -> None:
@@ -59,8 +68,8 @@ async def group_players(mass: MusicAssistant, leader: Player, members: list[Play
     await asyncio.sleep(0.5)
     for member in members:
         await mass.players.cmd_group(member.player_id, leader.player_id)
-    assert await wait_for(lambda: len(leader.state.group_members) >= 1 + len(members)), (
-        f"group did not form: {leader.state.group_members}"
+    assert await wait_for(lambda: len(leader.group_members) >= 1 + len(members)), (
+        f"group did not form: {leader.group_members}"
     )
 
 
@@ -81,9 +90,16 @@ def _create_mock_zeroconf() -> MagicMock:
     mock_zc.zeroconf = mock_inner_zc
     mock_zc.async_register_service = AsyncMock()
     mock_zc.async_update_service = AsyncMock()
-    mock_zc.async_unregister_service = AsyncMock()
+    mock_zc.async_unregister_service = AsyncMock(side_effect=_goodbyes_sent)
     mock_zc.async_close = AsyncMock()
     return mock_zc
+
+
+def _goodbyes_sent(_info: object) -> asyncio.Future[None]:
+    """Return a done future, like the awaitable the real unregister returns for its goodbyes."""
+    future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    future.set_result(None)
+    return future
 
 
 @pytest.fixture
@@ -91,9 +107,9 @@ async def e2e_mass(tmp_path: pathlib.Path) -> AsyncGenerator[MusicAssistant]:
     """
     Boot a hermetic MusicAssistant with only the fake `test` + demo player providers.
 
-    No real network discovery happens: mDNS (zeroconf) and SSDP are mocked and the
-    default device providers (dlna/sonos/...) are suppressed. The `test` music provider
-    and three grouped-capable demo players are configured and ready.
+    No real network discovery happens: mDNS (zeroconf) and SSDP are mocked, the
+    default device providers (dlna/sonos/...) are suppressed. The `test` music
+    provider and three grouped-capable demo players are configured and ready.
     """
     storage_path = tmp_path / "data"
     cache_path = tmp_path / "cache"
@@ -106,6 +122,7 @@ async def e2e_mass(tmp_path: pathlib.Path) -> AsyncGenerator[MusicAssistant]:
     mass_instance.dev_mode = True
 
     with (
+        use_ephemeral_server_ports(),
         patch(
             "music_assistant.controllers.discovery.controller.AsyncZeroconf",
             return_value=_create_mock_zeroconf(),
@@ -114,25 +131,52 @@ async def e2e_mass(tmp_path: pathlib.Path) -> AsyncGenerator[MusicAssistant]:
             "music_assistant.controllers.discovery.controller.AsyncServiceBrowser",
             return_value=NonCallableMagicMock(),
         ),
+        # the Sendspin server runs its own zeroconf instance
+        patch("aiosendspin.server.server.AsyncZeroconf", return_value=_create_mock_zeroconf()),
+        patch(
+            "aiosendspin.server.server.AsyncServiceBrowser",
+            return_value=MagicMock(spec=AsyncServiceBrowser),
+        ),
         patch(
             "music_assistant.controllers.streams.controller.check_ffmpeg_version",
             new=AsyncMock(),
         ),
-        # hermetic: no real SSDP search and no auto-loaded device providers
+        # hermetic: no real SSDP search
         patch(
             "music_assistant.controllers.discovery.controller.async_upnp_search",
             new=AsyncMock(),
         ),
-        patch("music_assistant.mass.DEFAULT_PROVIDERS", ()),
+        # hermetic: MusicBrainz knows none of the fake library items
+        patch(
+            "music_assistant.providers.musicbrainz.api_client.MusicBrainzAPIClient.get_data",
+            new=AsyncMock(return_value=None),
+        ),
+        patch(
+            "music_assistant.providers.musicbrainz.api_client.MusicBrainzAPIClient.get_url_data",
+            new=AsyncMock(return_value=None),
+        ),
+        patch(
+            "music_assistant.providers.musicbrainz.api_client.MusicBrainzAPIClient.get_browse_data",
+            new=AsyncMock(return_value=None),
+        ),
+        # hermetic: no auto-loaded device providers and no host-audio bridging
+        suppress_auto_loaded_providers(),
+        # no library sync starting on its own inside a running test
+        suppress_initial_library_sync(),
     ):
-        await mass_instance.start()
-        # configure the fake music + player providers
-        await mass_instance.config.save_provider_config("test", {})
-        await mass_instance.config.save_provider_config(
-            "_demo_player_provider", {"number_of_players": NUM_DEMO_PLAYERS}
-        )
-        await wait_for(lambda: len(demo_players(mass_instance)) >= NUM_DEMO_PLAYERS)
         try:
+            await mass_instance.start()
+            # configure the fake music + player providers
+            await mass_instance.config._create_provider_instance("test", {})
+            await mass_instance.config._create_provider_instance(
+                "_demo_player_provider", {"number_of_players": NUM_DEMO_PLAYERS}
+            )
+            await wait_for(lambda: len(demo_players(mass_instance)) >= NUM_DEMO_PLAYERS)
+            await wait_for_boot_to_settle(mass_instance)
+            adopt_bound_sendspin_port(mass_instance)
             yield mass_instance
         finally:
+            # also stop after a failed boot, or the half-started server's open database
+            # connections keep their non-daemon threads alive and hang the interpreter
+            # at exit (see the same note in music_assistant/testing.py)
             await mass_instance.stop()

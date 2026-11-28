@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING
 from music_assistant.models.audio_analysis_provider import AudioAnalysisProvider
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry, ConfigValueType, ProviderConfig
+    from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.provider import ProviderManifest
     from music_assistant_models.streamdetails import StreamDetails
@@ -61,25 +61,6 @@ async def setup(
     return DemoAudioAnalysisProvider(mass, manifest, config)
 
 
-async def get_config_entries(
-    mass: MusicAssistant,  # noqa: ARG001
-    instance_id: str | None = None,  # noqa: ARG001
-    action: str | None = None,  # noqa: ARG001
-    values: dict[str, ConfigValueType] | None = None,  # noqa: ARG001
-) -> tuple[ConfigEntry, ...]:
-    """
-    Return Config entries to setup this provider.
-
-    :param mass: MusicAssistant instance.
-    :param instance_id: id of an existing provider instance (None if new instance setup).
-    :param action: [optional] action key called from config entries UI.
-    :param values: the (intermediate) raw values for config entries sent with the action.
-    """
-    # If your provider needs configuration (e.g. API keys, server URLs),
-    # return ConfigEntry instances here. This demo provider needs no configuration.
-    return ()
-
-
 class DemoAudioAnalysisProvider(AudioAnalysisProvider):
     """
     Demo Audio Analysis Provider.
@@ -96,15 +77,46 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
       self._sessions[session_id]. Access it in process_pcm_chunk and _finalize.
     - Increment analysis_version when your algorithm changes significantly.
       The base class uses this to skip re-analysis of already-analyzed tracks.
+    - media_types declares the media types the provider is offered. This template does
+      not set it, so it keeps the default: tracks only. The comment below
+      analysis_version explains it.
     - If you have other conditions that determine whether to skip an analysis,
       implement them in _start_analysis and return False to reject the session.
     - Return AudioAnalysisData from _finalize; the base class persists it.
+    - To report what plays in a live source or on a radio station (for example a recognised
+      song), call self.report_stream_metadata(session_id, StreamMetadata(...)). Players show
+      it while the source or station reports nothing itself, a station's report once the
+      listener reaches the audio it was recognised in, until replaced or the session ends;
+      it is never stored. On a False return stop recognising for that session: the stream
+      has metadata of its own, or the session is gone.
+    - A recogniser must return quickly from process_pcm_chunk: copy the audio into a small
+      ring buffer and run the recognition in a task of its own, throttled (for example one
+      sample every 30 to 60 seconds, none after a False). Declare MediaType.RADIO (and
+      AUDIO_SOURCE if wanted) and return None from _finalize, so nothing is stored.
     """
 
     # Increment this when your analysis algorithm changes significantly.
     # The controller compares this against the stored version to decide
     # whether to re-analyze a track.
     analysis_version: int = 1
+
+    # The media types this provider is offered, as a frozenset of MediaType (for example
+    # frozenset({MediaType.TRACK, MediaType.PODCAST_EPISODE})). Without it the provider gets
+    # tracks only. Declare MediaType.AUDIO_SOURCE to follow a live source, such as a line-in or
+    # turntable, while it plays: it is offered only a source that allows analysis
+    # (AudioSource.allow_audio_analysis), gets its audio in realtime with no finalize, and
+    # nothing of such a session is stored.
+
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """
+        Return the (options) config entries for this (existing) provider instance.
+
+        Return an empty tuple when the provider has no options. Interactive setup
+        input (if any) is collected by a ``setup_flow.py`` module; one-shot buttons
+        are declared here as ``ConfigEntryType.ACTION`` entries and handled in
+        ``handle_config_action``.
+        """
+        return ()
 
     async def loaded_in_mass(self) -> None:
         """

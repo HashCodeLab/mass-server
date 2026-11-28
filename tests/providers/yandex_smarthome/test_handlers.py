@@ -19,7 +19,11 @@ from music_assistant.providers.yandex_smarthome.handlers import (
     handle_user_unlink,
     parse_action_payload,
 )
-from music_assistant.providers.yandex_smarthome.schema import DeviceListPayload
+from music_assistant.providers.yandex_smarthome.schema import (
+    DeviceListPayload,
+    YandexCapabilityType,
+)
+from tests.common import MockProvider, attach_mock, mock_player_mass
 
 
 @dataclass
@@ -39,6 +43,7 @@ class MockPlayer:
     supported_features: set[str] = field(default_factory=set)
     source_list: list[str] = field(default_factory=list)
     active_source: str | None = None
+    legacy_ids: list[str] = field(default_factory=list)
 
     @property
     def state(self) -> MockPlayer:
@@ -61,11 +66,12 @@ def _make_mass(players: list[MockPlayer]) -> MagicMock:
     mass.players.cmd_power = AsyncMock()
     mass.players.cmd_volume_set = AsyncMock()
     mass.players.cmd_volume_mute = AsyncMock()
+    mass.player_queues.play_media = AsyncMock()
     return mass
 
 
 # ---------------------------------------------------------------------------
-# Tests: handle_device_list
+# Tests for handle_device_list
 # ---------------------------------------------------------------------------
 
 
@@ -118,6 +124,26 @@ class TestHandleDeviceList:
         assert result.devices[0].id == "leader"
 
     @pytest.mark.asyncio
+    async def test_playlist_uris_register_mode_capability(self) -> None:
+        """Players without native sources get mode(input_source) when playlists are configured."""
+        players = [MockPlayer(player_id="p1")]
+        mass = _make_mass(players)
+        result = await handle_device_list(
+            mass,
+            "user1",
+            playlist_uris=("library://playlist/a", "library://playlist/b"),
+        )
+        assert len(result.devices) == 1
+        mode_caps = [
+            c for c in result.devices[0].capabilities if c.type == YandexCapabilityType.MODE
+        ]
+        assert len(mode_caps) == 1
+        assert mode_caps[0].parameters is not None
+        modes = mode_caps[0].parameters.modes
+        assert modes is not None
+        assert [m.value for m in modes] == ["one", "two"]
+
+    @pytest.mark.asyncio
     async def test_filters_by_exposed_ids(self) -> None:
         """Test filters by exposed ids."""
         players = [
@@ -133,7 +159,7 @@ class TestHandleDeviceList:
 
 
 # ---------------------------------------------------------------------------
-# Tests: handle_devices_query
+# Tests for handle_devices_query
 # ---------------------------------------------------------------------------
 
 
@@ -166,7 +192,7 @@ class TestHandleDevicesQuery:
 
 
 # ---------------------------------------------------------------------------
-# Tests: handle_devices_action
+# Tests for handle_devices_action
 # ---------------------------------------------------------------------------
 
 
@@ -199,6 +225,36 @@ class TestHandleDevicesAction:
         mass.players.cmd_play.assert_awaited_once_with("p1")
 
     @pytest.mark.asyncio
+    async def test_executes_on_an_exposed_player_whose_id_is_not_its_protocols(self) -> None:
+        """A player is exposed and driven by its player id, its state read from the player."""
+        mass = mock_player_mass()
+        player, _protocol = attach_mock(MockProvider("airplay", mass=mass), "ap_1")
+        player.update_state()
+        mass.players.cmd_play = AsyncMock()
+        payload = parse_action_payload(
+            {
+                "payload": {
+                    "devices": [
+                        {
+                            "id": "pl_ap_1",
+                            "capabilities": [
+                                {
+                                    "type": "devices.capabilities.on_off",
+                                    "state": {"instance": "on", "value": True},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+        )
+
+        result = await handle_devices_action(mass, payload, exposed_ids={"pl_ap_1"})
+
+        assert result.devices[0].capabilities[0].state.action_result.status == "DONE"
+        mass.players.cmd_play.assert_awaited_once_with("pl_ap_1")
+
+    @pytest.mark.asyncio
     async def test_missing_device_returns_error(self) -> None:
         """Test missing device returns error."""
         mass = _make_mass([])
@@ -226,7 +282,7 @@ class TestHandleDevicesAction:
 
 
 # ---------------------------------------------------------------------------
-# Tests: handle_user_unlink
+# Tests for handle_user_unlink
 # ---------------------------------------------------------------------------
 
 
@@ -241,7 +297,7 @@ class TestHandleUserUnlink:
 
 
 # ---------------------------------------------------------------------------
-# Tests: parse_action_payload
+# Tests for parse_action_payload
 # ---------------------------------------------------------------------------
 
 
@@ -376,7 +432,7 @@ class TestParseActionPayload:
 
 
 # ---------------------------------------------------------------------------
-# Tests: build_response
+# Tests for build_response
 # ---------------------------------------------------------------------------
 
 

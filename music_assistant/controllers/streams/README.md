@@ -6,12 +6,15 @@ This document provides an overview of the Music Assistant Streams Controller arc
 
 - [Overview](#overview)
 - [Network Architecture](#network-architecture)
+- [Inbound Audio](#inbound-audio)
 - [Core Components](#core-components)
 - [AudioBuffer](#audiobuffer)
 - [StreamsAudio](#streamsaudio)
+- [Stream Source Selection](#stream-source-selection)
 - [Streaming Pipeline](#streaming-pipeline)
-- [Analyze Callbacks](#analyze-callbacks)
+- [Audio Analysis](#audio-analysis)
 - [Smart Fades](#smart-fades)
+- [Audio Overlay](#audio-overlay)
 - [Stream Types](#stream-types)
 - [Configuration](#configuration)
 
@@ -23,8 +26,9 @@ The Streams Controller is a core controller that manages all audio streaming to 
 - Volume normalization (dynamic, measurement-based, and fixed gain)
 - Smart crossfading between tracks
 - Flow mode for continuous queue playback
+- Audio overlay: a looping sound effect (e.g. rain) mixed into queue playback
 - Announcement and plugin source streaming
-- Ahead-of-time audio analysis (loudness, beat detection) via buffer callbacks
+- Ahead-of-time audio analysis (loudness, smart fades) by analysis providers reading the buffer
 
 ## Network Architecture
 
@@ -33,6 +37,20 @@ The streams controller runs its own dedicated HTTP-only webserver on a separate 
 - **No SSL/TLS**: Many audio players (especially embedded devices) have limited resources and struggle with SSL handshakes. Since the stream server only runs on the internal network, encryption is unnecessary.
 - **No authentication**: Players need to access streams without credentials. Instead, stream URLs include a **session ID** that is validated on each request to prevent stale or invalid stream attempts.
 - **Separate port**: Keeps audio streaming isolated from the API, allowing independent scaling and configuration.
+- **Reachability probe**: `GET /info` answers with the server id and CORS headers (preflight included), so a browser on the local network can check that the published address leads to this server. The `streams/info` API command reports that address.
+
+## Inbound Audio
+
+Live announcements (`live_announcements.py`) are the one path where audio travels *into* the stream server rather than out of it: a client pushes raw PCM while a user speaks, and it is played on a player as an ordinary announcement.
+
+This splits across both webservers, because neither can do the job alone:
+
+- The **inbound** half is a WebSocket on the main webserver. Audio from a client is a privileged action, so it needs the authentication and the SSL support that the stream server deliberately does not have. Browsers additionally require a secure context to reach a microphone at all, which only the main webserver can offer.
+- The **outbound** half is an ordinary stream server route serving the buffered speech as a WAV. The announcement renderer only ever pulls its audio from a URL, so exposing the clip as one keeps live announcements on exactly the same path as every other announcement.
+
+The announcement is dispatched only once the clip is complete, not while it is still being spoken. Players that announce natively need the whole clip up front: AirPlay renders it to a file and schedules a single synchronized instant across every group member from its exact duration, and Sonos needs the duration to know how long the clip runs. Handing them a clip that is still growing gives one player type a head start and truncates another, so every player gets the same finished clip instead.
+
+A session is identified by an unguessable id that appears only in the stream URL, and it is dropped as soon as the announcement has been played.
 
 ## Core Components
 
@@ -41,13 +59,35 @@ controllers/streams/
   __init__.py          - Package init, exports StreamsController
   controller.py        - StreamsController: HTTP endpoints, public streaming API
   audio.py             - StreamsAudio: audio processing, stream acquisition, DSP/filters
+  audio_processing.py  - AudioProcessingManager: processing details (normalization, DSP, output quality) reported to clients
+  stream_sources.py    - Ranking of the copies of a media item (local file, streaming accounts) in the order they are tried
   audio_buffer.py      - AudioBuffer: in-memory PCM audio buffering with seek support
+  file_stream.py       - FileStream: a track as a WAV or MP3 file with a declared length, for players that fetch files
+  mixed_track.py       - MixedTrack: the stream of a track with the mixes it starts and ends with, kept so a file can be cut from it
+  audio_analysis.py    - AudioAnalysisController: analysis storage (audio_analysis.db) and scheduling
+  audio_analysis_codec.py - Packed on-disk format of an analysis record (JSON header plus binary array payload)
+  audio_analysis_database.py - AudioAnalysisDatabaseMixin: connection, schema version and quarantine of audio_analysis.db
+  announcements.py     - AnnouncementRenderer: renders an announcement (chime + clip) once in memory for all its readers
+  live_announcements.py - LiveAnnouncementManager: inbound WebSocket for spoken audio, played as an announcement
   constants.py         - Shared constants (buffer sizes, config keys)
   ogg_handler.py       - Chained OGG stream stitching for radio
-  smart_fades/         - Smart crossfade detection and mixing
-    analyzer.py        - Beat analysis for smart fade detection
-    fades.py           - Fade curve generation
-    mixer.py           - Crossfade mixing logic
+  smart_fades/         - Smart crossfade planning and mixing
+    mixer.py           - SmartFadesMixer: loads both analysis rows, picks the fade, runs the mix
+    fades.py           - SmartCrossFade, StandardCrossFade and VoiceOverFade: the ffmpeg mix per mode
+    planner/           - Transition planner, pure over the stored analysis (no audio bytes)
+      planner.py       - SmartCrossFadePlanner: pipeline, rescue pass, fallbacks, per-transition log line
+      context.py       - TransitionContext: per-transition facts (anchors, tier, vocals, kicks, segue facts)
+      candidates.py    - Candidate generators and the CandidateFactory that times each spec
+      policies.py      - Policies that reject or penalize a candidate
+      selection.py     - CandidateSelector: scores every candidate and applies the style rules
+      assembly.py      - PlanAssembler (winner EQ), fallback crossfade and emergency handoff factories
+    renderer.py        - TransitionRenderer: turns a TransitionPlan into the filter chain and timing
+    filters.py         - FFmpeg filters (EQ, time stretch, high-pass sweep, echo out, crossfade)
+    models.py          - TransitionPlan, TransitionStyle, TransitionTier and the other data models
+    bands.py           - Bar-level band power and kick runs from the stored band envelopes
+    structure.py       - Mastered fade-out and coda detection
+    vocal.py           - Vocal activity windows and the vocal collision math
+    helpers.py         - Shared constants plus energy, beat grid and key helpers
 ```
 
 Supporting modules in `helpers/`:
@@ -68,7 +108,7 @@ Supporting modules in `helpers/`:
 
 ### Buffer Modes
 
-- **SEEKABLE** (tracks): Maintains a deque of 1-second PCM chunks with seek support. Old chunks are discarded when the buffer reaches max size
+- **SEEKABLE** (tracks): Maintains a deque of 1-second PCM chunks with seek support. Old chunks are discarded when the buffer reaches max size, keeping up to 60 seconds (a fifth of the window on the smallest setting) of played audio for skipping back
 - **ROLLING** (radio/non-seekable): Short FIFO buffer (~15 seconds) where the consumer pops chunks sequentially
 
 ### Key Methods
@@ -79,6 +119,8 @@ Supporting modules in `helpers/`:
 - `AudioBuffer.read_chunk_for_analysis()` - Read one chunk for a passive analysis reader without mutating the buffer; raises when the chunk has been evicted (reader fell behind)
 - `AudioBuffer.fill()` - Start filling from an async generator of PCM chunks
 - `AudioBuffer.ready` - Event set when enough chunks are buffered past the seek point (threshold-based)
+- `AudioBuffer.users` - The parties that wait for the buffer's audio or read it
+- `AudioBuffer.release_if_unneeded()` - Give up the audio and the source of a buffer that nobody reads and that left its queue's scope
 
 ### Buffer Lifecycle
 
@@ -87,9 +129,37 @@ Supporting modules in `helpers/`:
 2. Buffer starts filling from get_media_stream() in background
 3. Analysis (loudness, smart fades) reads the same buffer in parallel, at lower priority
 4. Player requests stream -> get_queue_item_stream() calls buffer.get_stream()
-5. ~30s before track end: _prepare_next_audio_buffer() pre-fills next track
-6. _cleanup_stale_queue_buffers() clears old buffers to free memory
+5. prepare_next_audio_buffer() pre-fills the item after the streamed one: 60s before the end of
+   its stream, or for a realtime source once its audio has fully arrived
+6. The queue's release_unneeded_audio() gives up every buffer that left its scope and that
+   nothing reads
 ```
+
+A player that moves on to another track by itself, after a skip on the speaker or a track it gave up
+on, leaves the old track's buffer filling. On a provider with a stream limit that buffer holds the
+slot the new track needs, so the single-item route cancels it once the player asks for another track
+and no open request still streams the old one.
+
+A buffer keeps track of its users. `get_buffer()` lists whoever only waits for the first audio,
+`get_raw_stream()` every open read stream, and `get_queue_item_stream()` holds one `BufferUser` from
+the moment it takes the buffer until it ends, so the wait for a source slot and the time before its
+first read count as well. A stream also claims the queue item it decided to play, which holds the
+item's buffer before the stream has it and when someone else creates it: the item stream for its
+whole life, the flow stream from the moment it selects a track. The route that serves a single item
+to a speaker claims it as well (`claim_item()`), from the moment it accepts the request until the
+request ends: the item is held while the response is set up. A claim counts for the playback
+session its stream is part of, and no longer once the queue the item is on plays in another session
+or in none. The source of a buffer that still fills holds a stream slot of its provider, which lists
+those buffers in `stream_slot_holders`. The slot is taken in the name of the buffer's queue, and a
+source that delivers at playback pace can leave it reserved for that queue when it gives it back
+(the player queues README says when). `release_if_unneeded()` gives up the audio and the source of
+a buffer that no stream reads or holds to read and that left its queue's scope (the player queues
+README says when that is), whether its source still fills or has delivered everything. It makes the
+buffer invalid on the spot, so nobody takes it while its source unwinds, and a caller that only
+waited for its first audio gets no buffer. It runs when a user of a buffer leaves, when a claim
+ends, when the scope of its queue can have changed, and for every holder of a provider's slots when
+a track needs one and none is free; when none of them gives way, a debug line names the holders,
+their users and the streams that claim their items.
 
 ### Error Handling
 
@@ -104,16 +174,36 @@ Supporting modules in `helpers/`:
 - **Stream acquisition**: `get_media_stream`, `get_stream_details`, radio/HTTP/file stream helpers
 - **Queue streaming**: `get_queue_item_stream`, `get_queue_item_stream_with_smartfade`, `get_queue_flow_stream`
 - **Format selection**: `get_output_format`, `select_pcm_format`, `select_flow_format`
-- **DSP and filters**: `get_player_filter_params`, `get_player_dsp_details`, `get_stream_dsp_details`
-- **Crossfade management**: `crossfade_allowed`, `clear_crossfade_data`
-- **Loudness analysis**: `attach_loudness_analyzer` (via buffer callbacks)
+- **DSP and output plans**: `get_player_output_plan`, `get_player_dsp_details`, `get_stream_dsp_details`
+- **Crossfade management**: `crossfade_allowed`, `fade_into_pending`, `fade_pending`, `clear_crossfade_handover`
+
+`AudioProcessingManager`, initialized as `self.audio_processing` on the
+StreamsController, combines queue processing and per-player output plans into complete
+`AudioProcessingChain` snapshots attached to `StreamDetails`.
+
+## Stream Source Selection
+
+A library track often has several copies: a local file, the same track on one or more streaming services, another account of the same service. `_get_stream_details` builds the candidates in `_get_streamdetail_candidates`: each available mapping is expanded to the instances that can serve it (the mapped instance, then the other accounts of the same streaming catalog) and narrowed to the music sources the playback user may use. Of a streaming service those are the accounts closest to the user (`helpers/provider_access.py`): their own, else the ones shared with them by name, else the ones shared with all. `rank_stream_sources` (`stream_sources.py`, pure, no provider calls) then orders them, and `_request_streamdetails` tries them in that order:
+
+1. **The pin**: the copy the queue item's listing had for it (`QueueItem.origin`, see the player queues README) comes first, except in the `best_quality_per_track` mode. Audiobooks and podcast episodes keep their pin in every mode, so their progress stays on the account they were started from.
+2. **Local first**: in the `prefer_local` mode, a non-streaming source (files, Plex, Subsonic, ...) before a streaming service.
+3. **Own accounts**: the playback user's own music sources before shared ones.
+4. **Quality**: the quality tier (unknown, low and high bit rate lossy, lossless, hi-res), then the mapping's quality score, which carries a small bonus for local and in-library copies.
+5. **Mapped instance**: the instance a copy is mapped on before another account standing in for it.
+6. **Ids**: the instance id, then the item id, so equal copies are tried in the same order at every selection and across restarts.
+
+**Upgrade pass.** With `upgrade_below_quality` set, a first copy known to be below that tier gives way to every copy of a better tier: first the ones that reach the threshold, in the order above, then the others, the closer to the threshold the sooner. A copy of unknown format is not taken to be below the threshold, and its format is learned when it streams. It is the only setting that relaxes the pin, local first and the own-account preference; a source the playback user may not use never serves them. Audiobooks and podcast episodes are left out. When the first copy of a library track is still below the threshold after that pass, the other streaming services are searched for a match, at most once per queue item and within one `STREAM_SLOT_MATCH_TIMEOUT` for the whole search, and the candidates are ranked again. The search runs when an item's stream details are resolved, in practice the first time: for the item playback starts on that delays its start, for the items after it that is the next-track preparation, while the item before it plays. A reselection around a source at its stream limit does not search for a better copy. A match is stored as an unclaimed mapping, so a playback-time match never merges library items; a match of unknown quality is only stored, as it can not be judged against the threshold, and later plays learn its quality. A track no service has keeps the chosen copy, and a service without a match is not searched for that track again for a day (a `mass.cache` entry, which the stream-limit search honours as well).
+
+Accounts set to step in when a closer one is busy are ranked apart and follow all other candidates, so they only serve a stream that none of those can.
+
+Every candidate carries a short reason ("pinned", "own account", "hi-res 96/24", "upgrade: lossless 44.1/16 over lossy 320 kbps", ...), logged at debug level as the stream source order. An album picks its one source at enqueue time with `select_container_source`, which ranks whole listings in a similar way (local first, own accounts, a listing with every track, then quality); see the player queues README.
 
 ## Streaming Pipeline
 
 ```
 Music Provider -> get_media_stream() -> FFmpeg (decode to raw PCM)
-    -> AudioBuffer (raw PCM storage, analyze callbacks run here)
-    -> buffer.get_stream() -> Optional: FFmpeg (volume normalization, speed, fade-in)
+    -> AudioBuffer (raw PCM storage, analysis providers read it here)
+    -> buffer.get_stream() -> Optional: FFmpeg (volume normalization, limiter after a positive gain, speed, fade-in)
     -> Optional: Smart Fades (crossfade mixing between tracks)
     -> FFmpeg (encode to output format with player-specific DSP)
     -> HTTP Response / Direct PCM stream
@@ -124,30 +214,142 @@ Music Provider -> get_media_stream() -> FFmpeg (decode to raw PCM)
 1. **HTTP endpoints** (`serve_queue_item_stream`, `serve_queue_flow_stream`): Used by players that consume HTTP streams (Chromecast, DLNA, Sonos, etc.)
 2. **Direct PCM** (`get_stream`): Used by player providers that consume raw PCM directly (AirPlay, Sendspin, etc.)
 
-## Analyze Callbacks
+A stream is asked for under the id of a protocol (or a player), and `PlayersController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none.
 
-AudioBuffer supports registering chunk callbacks that receive raw PCM data as it flows into the buffer. This enables ahead-of-time analysis without re-streaming:
+### The Length of a Stream
+
+An HTTP stream declares no `Content-Length`: it ends when its audio does. Two traits of a player's protocol change that, and neither is a user setting:
+
+- A player that is built around files (`PlayerProtocol.fetches_files`: Sonos speakers, DLNA renderers and Cast devices) gets a track as a file with its real length, see below.
+- A player that stops or loops the audio without a length (`PlayerProtocol.requires_content_length`: Bluesound, Samsung WAM and Yandex Station) gets one on every stream that is not a file. A single item declares an estimate from its duration (`get_content_length`). The flow stream, a live source and an item without a duration declare 12 hours of audio, and the stream of a universal group 4 GiB: a length they never reach. An announcement is rendered in full and sent with its real length.
+
+### A Track as a File
+
+A player that is built around files (`PlayerProtocol.fetches_files`) wants the length of a track up front, and pauses, resumes and seeks by asking for a part of the file. For such a player `serve_queue_item_stream` serves a track as a WAV or an MP3 file: a `Content-Length`, `Accept-Ranges: bytes`, and a `206` for a `Range` request. The flow stream is never a file. `StreamsController.serves_as_file` decides: a track with a known duration, WAV or MP3 as output codec (the two whose size is known before the audio is encoded), normal playback speed, no fade-in and no declared tail overlap. Everything else keeps the stream without a length.
+
+- The file is virtual. Every request that needs audio gets an encode of its own, read from the track's `AudioBuffer` at the position that belongs to the byte offset, and that encode ends with its connection. Nothing goes to disk; only the first megabyte of a file is kept in memory, because players ask for the start again before they resume or seek.
+- The same offset always gives the same audio. A player may put the bytes of different requests next to each other, so an encode starts a second or more before the part that is asked, and drops what comes before it: filters and resamplers have settled by then. It starts on a whole frame of every format the audio passes through, which for a WAV file is a whole second. What is left is dither, when a WAV file goes from more bits to 16.
+- An MP3 file is frames of 1152 samples at 320 kbit/s and nothing else: no tag, no Xing header, and no bit reservoir (`-reservoir 0`), so no frame holds audio of another one. It has one frame more than its audio fills, and a frame is 144 x bit rate / sample rate bytes. At 44.1 kHz that is no whole number, and the encoder pads frames with a byte in a pattern that starts over every 49 frames (51200 bytes); `mp3_frame_offset` follows it. An encode starts on a frame where that pattern starts over and that is a whole frame of every sample rate the audio passes through (every 1.28 seconds at 44.1 kHz, every 0.12 seconds at 48 kHz), a second or more before the part, and the encoder gets its audio without dither. Its frames are then the very bytes of one encode of the whole file. The last 128 bytes, where a renderer looks for an ID3v1 tag before it plays or seeks, are answered with zeros without an encode, also for a renderer that asks for them at the end of a size the file had before its audio ended short of it.
+- The declared length is exact when the track was decoded to its end before the first request, and else its duration plus a second. Audio that ends before the declared length just ends the body; from then on the file has its real size, and a request at or past it gets a `416` with that size. More audio than declared is cut off.
+- Pacing stays with ffmpeg, as for every stream. A file hands out 30 seconds of head start, 6 per encode as any other stream gets when it starts, so once five encodes have handed audio to their player the ones after start at playback speed. An encode that ends or is replaced before it hands its player any audio gives its head start back, and each player that reads the file holds the head start of its own encode.
+- One encode runs per file and address: a request for another part ends the one before it from the same address. A request from another address is another player (a speaker that leaves a group asks for its own part as it goes) and runs beside it until that player hangs up, when its part starts in what the file has sent since a request last took it over (from where that request started up to the furthest byte handed to a player since): it gets audio that left before, and then runs along. A request for any other part takes the file over: it ends every encode that runs, and what the file has sent starts again there. What it had sent before the last take-over is kept: a player that the take-over ended asks again for where it was, takes the file back, and what was sent goes on from that. So audio that was not sent yet only leaves at playback pace plus the file's head start, however many addresses ask. Behind a proxy every request has the same address. A player has three files at most, and they go when the queue stops.
+- A file is kept under the id its url names. The protocol that id resolves to (`PlayersController.get_output_protocol`) renders each part and gets the callbacks; for a sync group that is the protocol of its leader now. So a group that changes its leader goes on with the same file: its formats stay those it was made with, and the parts after the change get the DSP of the new leader.
+- A GET for a file the player asked for before, of the item the queue plays now, means the player resumed or seeked by itself: the stream calls `PlayerProtocol.on_file_requested_again`. A player that does not report its new position by itself (a DLNA renderer) reads its state back from the device then.
+
+In a queue with crossfade or smart fades the stream of a track is more than the track: it starts with the end of the mix that the track before it began (the lead-in), and it ends with the first part of the mix into the track after it. `get_queue_item_stream_with_smartfade` makes those mixes once and live, as for every player. `MixedTrack` runs that stream as passes and keeps what the mixes yield, so a file can be cut from it:
+
+- A pass that plays the track from its start takes the fade into it, which becomes the lead-in of the file. The track's own audio goes to the request that drives the pass, at the pace of that request. From the moment the track is read to its end the pass runs on by itself: the held tail and the mix are kept as the end of the file, and the rest of the mix goes to the next track as for any stream.
+- A later request gets the lead-in and the end from memory, and the audio between them from the track's buffer. When the end has not been made yet it runs a pass of its own from its position (`start_ms`), which takes no fade into the track and stores no duration. A pass ends with its request, unless it is making a lead-in or an end.
+- One pass runs at a time. While it runs for a player that is still there, a request of another player reads beside it: the track's own audio from the buffer, up to where a pass starts at the latest, and the end once it is kept. When that request gets there before the end is made, a pass that waits for no request takes the place of the running one and makes the end, and the request that drove the pass reads on from the buffer. So no request waits for another player to read on. A request that waits for a mix looks every half second whether its player is still there, and a pass that waits for no request makes no mix once every player has gone.
+- The track's own audio is read from a whole number of seconds after the lead-in, one to two seconds before the audio that is asked: a whole frame in every format, so the same samples as in the pass from the start, and with the volume normalization that the fade into the track pinned it to. The tail that is held back for a fade is cut at exactly the fade window, so every pass starts the fade at the same moment. A pass never starts inside that tail: a request into the last seconds of a track reads the track from before it, so the mix is the one a playthrough makes.
+- The file declares the track from its start to its end, and four seconds more with smart fades, which can slow the end of a track down. Once the fade into the track is known the size is what the fade left of the track, and once the end is made it is the real size. The body ends where the mix has taken over.
+- Kept as PCM, for the track that plays and the one after it: the lead-in and the end, each at most the fade window (8 seconds by default, 45 with smart fades).
+- A track that comes around again while its file is still kept (a queue that repeats one track, or two) would get the file of its play before, with those mixes in it. Such a queue keeps the stream without a length.
+
+An item that declares a tail overlap keeps the stream without a length. The track it plays into is a file that starts with that mix.
+
+## Audio Analysis
+
+When a buffer starts from the beginning of an item (not for audio sources or sound effects), `audio_buffer.py` hands it to `AudioAnalysisController.start_analysis()`. Every audio analysis provider that is offered the session can accept it and reads the same retained PCM at low priority, so a track is analysed while it plays without a second fetch. Results are stored in `audio_analysis.db`.
+
+A provider declares the media types it is offered in `media_types` (tracks only by default). `_start_analysis_on_providers()` offers a session, live or background, only to the providers that declared its media type.
+
+A live source (`MediaType.AUDIO_SOURCE`) has no buffer. `get_audio_source_stream()` hands its audio to `AudioAnalysisController.start_source_analysis()`, which offers it only to providers that declared `AUDIO_SOURCE`, and only when the source allows it (`AudioSource.allow_audio_analysis`, set by the plugin for a live input such as a line-in, unless the user disabled it in the settings of that input; off for what a streaming service delivers to a receiver). With no such provider nothing is started and the stream copies no audio. The session runs in realtime while the stream does and the source its session holds allows it (a plugin whose setting changes hands the session the rebuilt source with `PlayerController.refresh_source()`): audio is fed in one-second blocks without ever waiting, dropped beyond `LIVE_SOURCE_BACKLOG_SECONDS` while a provider falls behind, and a failure of the analysis switches it off for the rest of the stream instead of failing the stream. One worker owns the session from the providers' start to the end of the stream, and releases all of it at whatever stage it ends. Nothing of it is stored: no result, no failure, no place in the background scan.
+
+A radio station has one session, shared by every buffer that plays it: a later buffer of the station joins it, the reader goes on with another buffer when the one it reads ends, and skips ahead when it falls behind the played audio.
+
+A provider can report what plays in a live source or on a radio station with `AudioAnalysisProvider.report_stream_metadata()`, which `AudioAnalysisController.show_stream_metadata()` hands to the session. It returns whether the report is accepted; on False the provider stops recognising for that session. Reported metadata is display only and never stored. A recogniser returns quickly from `process_pcm_chunk` and recognises in a throttled task of its own (one sample every 30 to 60 seconds).
+
+- **Live source**: it is shown on the source's session (`PlayerController.show_analysis_metadata()`) while the owning plugin has reported nothing itself (`AudioSourceSession.stream_metadata_reported`), and only for the stream the analysis follows. It is withdrawn when the session ends or the reporting provider leaves it.
+- **Radio station**: it is kept on the station's session, never in `StreamDetails`, so the station's own metadata keeps its provenance. A report becomes due once the listener reaches the audio it came from (the reader's lead over the playback position of the buffer it reads) and is then shown on every queue whose buffer is joined. `AudioAnalysisController.shown_stream_metadata()` gives what a stream shows: the station's own metadata, or else the recognised one. The player's current media, its artwork and the ICY title Music Assistant relays all read it. Once the station sends metadata of its own, that wins for the rest of the session and reports are refused. The recognised title is withdrawn when the session ends, the reporting provider leaves it, or the station sends its own metadata.
 
 ### Loudness Measurement
-- Attached automatically when a new buffer is created (tracks and radio)
-- Feeds up to 2 minutes of PCM into an FFmpeg `ebur128` process
+- Produced by the `loudness_analysis` provider (`providers/loudness_analysis/`): FFmpeg `ebur128` over up to 10 minutes of PCM
 - Result stored for future volume normalization (avoids dynamic mode overhead)
 
-### Smart Fades Beat Analysis
-- Attached automatically for music tracks (MediaType.TRACK only, not podcasts/audiobooks)
-- Collects first 45 seconds (intro) and last 45 seconds (outro) of audio
-- Triggers librosa beat detection in a background thread
-- Results cached for crossfade timing decisions
-
-Both analyzers check for existing measurements before starting, avoiding redundant work.
+### Smart Fades Analysis
+- Produced by the `smart_fades` audio analysis provider (`providers/smart_fades/`), for music tracks only (`MediaType.TRACK`): live through `AudioAnalysisController.start_analysis()` while a track streams, and by the background scan for local files
+- Stores the whole track's beats, downbeats, BPM, meter, key, RMS energy, four band RMS envelopes (`band_rms_*`) and FireRed vocal activity in `audio_analysis.db`; the provider's README describes the models
+- The mixer reads both rows with `get_audio_analysis()` at `SMART_FADES_ANALYSIS_DOMAIN` priority
 
 ## Smart Fades
 
-The smart fades system provides intelligent crossfading between tracks:
+Smart fades mix the outgoing track's held-back tail (up to 45 seconds) with the incoming track's head in one ffmpeg process, in both flow mode (continuous stream) and per-item mode (gapless playback). `SmartFadesMixer.build()` picks the fade for each boundary from the crossfade mode:
 
-- **Smart Crossfade**: Analyzes audio beats to detect natural fade points
-- **Standard Crossfade**: Fixed-duration overlap crossfade with silence stripping
-- Operates in both flow mode (continuous stream) and per-item mode (gapless playback)
+- `SMART_CROSSFADE`: `SmartCrossFade` plans the transition with `SmartCrossFadePlanner` and renders it with `TransitionRenderer`
+- `STANDARD_CROSSFADE`: `StandardCrossFade`, a fixed-length overlap after stripping trailing silence
+- `VOICE_OVER`: `VoiceOverFade`, a declared transition that plays as declared and is never planned
+
+An item that declares a tail overlap (`StreamDetails.tail_overlap`) plays it as `VOICE_OVER` into the item it was planned against, whatever the queue's crossfade setting: on the flow stream, and per item on a player that plays gapless, where the incoming item's request takes the smart fade stream to pick the mix up. A plugin about to queue such items asks for the queue's boundaries to be mixed with `set_boundary_mix_required`; at each play start the controller then puts only a player whose selected output protocol cannot play gapless in flow mode.
+
+A smart crossfade falls back to the standard crossfade when a track has no analysis row with BPM and beats, when the planner raises `SmartFadeNotApplicable` (the held-back tail falls silent within its first 8 seconds, or no candidate fits), or when the build fails.
+
+### Planner Pipeline
+
+The planner reads only the two `AudioAnalysisData` rows and the length of the held-back tail, never audio. `SmartCrossFadePlanner.plan()` runs:
+
+1. `build_transition_context()` computes the frozen `TransitionContext`: the outgoing anchor (energy mix-out point, folded with the kick die-out and snapped to a downbeat) and audible end, the tier and what made it a quick fade, vocal masks, kick runs, mastered fade and coda zones, and the segue facts. A quiet but audible outro is anchored at its audible end and planned like any other tail.
+2. The generators in `default_generators()` emit `CandidateSpec`s: bar ladders at several outgoing anchors and incoming entries, segue overlaps, filter outs and echo outs.
+3. `CandidateFactory.build()` times each spec into a `Candidate`, a `TransitionPlan` (anchor, overlap, entry trim, tempo ramp) plus `PlanMetrics` (audible trim, vocal collision, kick clash), or drops it as infeasible.
+4. `CandidateSelector` scores every candidate against every policy in `default_policies()` and picks the lowest total penalty among the survivors, under the style rules below. Every policy runs on every candidate, so the VERBOSE scoreboard is complete.
+5. `PlanAssembler.finalize()` adds the EQ handover to the winner only.
+
+`SmartCrossFade.build()` then hands the plan to `TransitionRenderer` for the filter chain and `CrossfadeTimingInfo`.
+
+When every candidate is rejected, or no blend or cut survives, a rescue pass tries late-anchored rungs, a segue (also for a beatmatchable pair) and, for a pair that can't be beatmatched, the dressed styles. Without a winner there, `FallbackCrossfadeFactory` ships a plain 8 second equal-power fade, or `EmergencyHandoffFactory` a 0.4 to 1 second click-free handoff when the fallback's vocal collision exceeds twice the candidate limits.
+
+### Transition Styles
+
+The plan's `TransitionStyle` says how it is timed and rendered. `TransitionContext.preferred_style` is `BLEND` for a beatmatchable tier and `SEGUE` for every other pair, and `OverlapPreferencePolicy` penalizes the other styles.
+
+- `BLEND`: the beatmatched blend, on tier `FULL_BLEND` or `TEMPO_BLEND`. A pair is beatmatchable with the same meter, a BPM gap of at most 8 % and at least 8 regular downbeats before the anchor; `FULL_BLEND` also needs compatible keys, RMS data and 4/4. 8 bars, 16 on a full blend between two near-instrumental decks, with a bass, mid and high EQ handover. The outgoing track ramps its tempo (rubberband, at most 8 %) in the 10 seconds before the overlap; `_drop_unneeded_stretch()` ships the blend unstretched when a deck has no kick in the overlap. A segue never replaces a surviving blend.
+- `SEGUE`: an unsynced overlap where the outgoing track has gone quiet. The quiet tail runs from the last bar-smoothed point at or above -8 dB of the track's sustained level to the audible end, the quiet head from the incoming start to its first rise to that level. The overlap is their sum, capped at 15 seconds and the room, and shrinks in steps down to the cut's length (at least 2 seconds) for the clash checks to choose from; quiet material shorter than that gives no segue. Within the quiet material a side that is already quiet plays as recorded (`nofade`) and a loud side fades equal-power; a longer overlap fades both sides. A segue that fades both sides keeps the EQ handover. A segue replaces a cut only when it lasts at least as long.
+- `FILTER_OUT`: 4 or 2 outgoing bars (2 across meters) under a high-pass that sweeps from 20 to 600 Hz along with the volume fade, so the outgoing kick drops out. It suits a pair in the same meter up to a 20 % BPM gap.
+- `ECHO_OUT`: the outgoing dry signal stops on a downbeat, the beat before it repeats as four decaying taps at the outgoing tempo, and the incoming track starts at full level on its first downbeat. The mix runs through a -0.5 dB limiter. It suits a BPM gap above 20 % or a pair across meters.
+- `CUT`: an unsynced volume fade without EQ: 4 bars up to a 12 % BPM gap, 2 bars up to 20 %, 1 bar beyond, at most 2 bars across meters.
+
+A dressed style (`FILTER_OUT`, `ECHO_OUT`) replaces a winning cut whose kicks overlap for more than one beat, and wins on its own only in the rescue pass. The style that suits the gap (`TransitionContext.dressed_style`) wins when one survives, the other is the fallback.
+
+### Clash Checks
+
+Both checks only count what plays on both decks at once, so a voice or a kick on one side is never a clash.
+
+- Vocals (`VocalCollisionPolicy`): rejects 2 seconds or more of overlapping vocals, or 0.35 seconds or more weighted by the fade's simultaneous gain (`4p(1-p)`), and penalizes less. It abstains when both decks read as singing throughout (`vocal_collision_reliable`), and such a pair gets no segue.
+- Drums (`RhythmClashPolicy`): a bar carries a kick when its stored low band (20 to 120 Hz) reaches half the track's reference. It judges segues and dressed styles only, rejecting more than 2 bars of overlapping kicks, weighted the same way, and penalizing less. A blend beatmatches its kicks, and a clashing cut gives way to a dressed style at selection.
+
+Within its steps, the clash checks decide how long a segue runs. A segue may also run up to 15 seconds over loud material when neither deck sings near the boundary (vocal data required on both) and at least one of them has almost no kick there (`_beatless_long_qualifies()`).
+
+### Logging and Replay
+
+With the streams setting `smart_fades_log_level` at DEBUG, the planner logs one `planned transition:` line per boundary: style, tier, quick fade trigger (meter, tempo or beat grid), strategy, winning generator, bars, overlap, BPM gap, whether a blend stretches, and a reason for a segue (quiet tail and head, curves, which deck sings and kicks) or a dressed style (the kick clash of the cut it replaced). VERBOSE adds the context line and the full per-candidate scoreboard.
+
+`scripts/smart_fades_replay.py` plans random track pairs from copies of a server's `audio_analysis.db` and `library.db` without playing anything, and writes `pairs.csv` and `summary.txt` (tiers, styles, overlap lengths, quick fade triggers, vocal and drum overlap, music style). To measure a planner change, run it on both sides with the same databases, seed and `--buffer`; `--code` loads `music_assistant` from another checkout. It reads analysis data and library metadata only, never audio.
+
+```
+python -m scripts.smart_fades_replay \
+    --analysis-db ~/.musicassistant/audio_analysis.db \
+    --library-db ~/.musicassistant/library.db \
+    --n 3000 --seed 20261010 --buffer 45 --out /tmp/replay
+```
+
+## Audio Overlay
+
+The audio overlay is a per-queue feature (configured via `player_queues/overlay`) that mixes a
+looping sound effect — any `sound_effect` media item offered by a provider — into the queue's
+audio stream:
+
+- Mixing happens once per queue stream (ffmpeg `amix`, overlay looped via `-stream_loop -1`),
+  so all (synced) players consuming the stream hear the identical mix.
+- An active overlay forces flow mode: the overlay must play continuously across track
+  boundaries, which is impossible with per-item stream requests. Radio is the exception —
+  it always plays as a single long-lived stream and is wrapped per-request instead.
+- The internal PCM format is upgraded to F32 (like crossfade/DSP) for clipping-free headroom.
+- Failures degrade gracefully: when the overlay source can not be resolved, playback simply
+  continues without overlay; when the overlay input dies mid-stream, ffmpeg keeps passing
+  the main audio. Music playback is never interrupted by the overlay.
+- Note: audio already sitting in a player's (pre)buffer is unaffected by overlay changes,
+  which is why the queue controller restarts playback on an audible change. For the same
+  reason a seek can momentarily shift the overlay position — acceptable for ambient content.
 
 ## Stream Types
 
@@ -155,7 +357,7 @@ The smart fades system provides intelligent crossfading between tracks:
 |------|-------------|-------------|
 | Queue tracks | Yes (SEEKABLE) | Regular track playback with full buffering |
 | Radio streams | Yes (ROLLING) | Short rolling buffer, non-seekable |
-| Announcements | No | Short one-off audio (TTS), streamed directly |
+| Announcements | No (own in-memory render) | Short one-off audio (TTS), rendered once and shared by all consumers |
 | Plugin sources | No | Real-time audio (microphone, aux), streamed directly |
 
 ## Configuration
@@ -168,3 +370,5 @@ Key configuration entries (in streams controller config):
 | `volume_normalization_radio` | String | `fallback_dynamic` | Normalization mode for radio |
 | `volume_normalization_tracks` | String | `fallback_dynamic` | Normalization mode for tracks |
 | `allow_crossfade_same_album` | Boolean | `false` | Whether to crossfade consecutive album tracks |
+| `stream_source_mode` | String | `best_quality` | Which copy plays when a track has several: `best_quality`, `prefer_local` or `best_quality_per_track` |
+| `upgrade_below_quality` | String | `off` | A chosen copy below this quality (`lossy_high`, `lossless`, `hires`) gives way to a better one |

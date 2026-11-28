@@ -23,11 +23,15 @@ from audible import AsyncClient
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
+
+    from music_assistant.models.music_provider import MusicProvider
 from music_assistant_models.enums import ContentType, ImageType, MediaType, StreamType
 from music_assistant_models.errors import (
     LoginFailed,
     MediaNotFoundError,
     ProviderUnavailableError,
+    RateLimited,
+    RetriesExhausted,
 )
 from music_assistant_models.media_items import (
     Audiobook,
@@ -42,7 +46,14 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.helpers.datetime import utc
+from music_assistant.constants import DEFAULT_AUDIOBOOK_PODCAST_GENRE
+from music_assistant.helpers.datetime import from_iso_string, utc
+from music_assistant.helpers.podcast_parsers import rank_episodes_by_date
+from music_assistant.helpers.throttle_retry import (
+    ThrottlerManager,
+    parse_retry_after,
+    throttle_with_retries,
+)
 from music_assistant.mass import MusicAssistant
 
 CACHE_DOMAIN = "audible"
@@ -54,7 +65,15 @@ CACHE_CATEGORY_PODCAST_EPISODES = 4
 
 # Content delivery types
 AUDIOBOOK_CONTENT_TYPES = ("SinglePartBook", "MultiPartBook")
-PODCAST_CONTENT_TYPES = ("PodcastParent",)
+# Podcasts are normally reported as "PodcastParent", but (older) Audible Original
+# series are still reported with the legacy "Periodical" delivery type.
+PODCAST_CONTENT_TYPES = ("PodcastParent", "Periodical")
+# legacy series report their episodes as show issues rather than podcast episodes
+SHOW_CONTENT_TYPE = "Show"
+
+# Audible publishes no rate limit for its API, so stay at a modest 4 requests per second
+API_RATE_LIMIT = 4
+API_RATE_PERIOD = 1
 
 _AUTH_CACHE: dict[str, audible.Authenticator] = {}
 
@@ -109,31 +128,67 @@ async def refresh_access_token_compat(
     return {"access_token": access_token, "expires": expires}
 
 
-async def cached_authenticator_from_file(path: str) -> audible.Authenticator:
+async def cached_authenticator_from_file(
+    path: str, locale: str | None = None
+) -> audible.Authenticator:
     """
     Get an authenticator from file with caching and signing auth validation.
 
     :param path: Path to the authenticator JSON file.
+    :param locale: The configured marketplace locale; when the stored file disagrees,
+        the configured locale wins and the file is corrected.
     :return: The cached or loaded Authenticator instance.
     """
     logger = logging.getLogger("audible_helper")
-    if path in _AUTH_CACHE:
-        return _AUTH_CACHE[path]
+    auth = _AUTH_CACHE.get(path)
+    if auth is None:
+        logger.debug("Loading authenticator from file %s and caching it", path)
+        auth = await asyncio.to_thread(audible.Authenticator.from_file, path)
 
-    logger.debug("Loading authenticator from file %s and caching it", path)
-    auth = await asyncio.to_thread(audible.Authenticator.from_file, path)
+        # Verify signing auth is available (not affected by API changes)
+        if auth.adp_token and auth.device_private_key:
+            logger.debug("Signing auth available - using stable RSA-signed requests")
+        else:
+            logger.warning(
+                "Signing auth not available - only bearer auth will work. "
+                "Consider re-authenticating for more stable auth."
+            )
 
-    # Verify signing auth is available (not affected by API changes)
-    if auth.adp_token and auth.device_private_key:
-        logger.debug("Signing auth available - using stable RSA-signed requests")
-    else:
+        _AUTH_CACHE[path] = auth
+
+    # auth files written by older versions can hold the marketplace from before a
+    # locale change; the configured locale is authoritative, so correct the file
+    if locale and (auth.locale is None or auth.locale.country_code != locale):
         logger.warning(
-            "Signing auth not available - only bearer auth will work. "
-            "Consider re-authenticating for more stable auth."
+            "Marketplace in auth file (%s) does not match the configured locale (%s), correcting",
+            auth.locale.country_code if auth.locale else None,
+            locale,
         )
+        auth.locale = audible.localization.Locale(locale)
+        await asyncio.to_thread(auth.to_file, path)
 
-    _AUTH_CACHE[path] = auth
     return auth
+
+
+def evict_cached_authenticator(path: str) -> None:
+    """
+    Drop the cached authenticator for the given file path, if any.
+
+    :param path: Path to the authenticator JSON file.
+    """
+    _AUTH_CACHE.pop(path, None)
+
+
+async def deregister_auth_file(path: str) -> None:
+    """
+    Deregister the virtual device registration stored in the given auth file.
+
+    :param path: Path to the authenticator JSON file.
+    """
+    auth = _AUTH_CACHE.pop(path, None)
+    if auth is None:
+        auth = await asyncio.to_thread(audible.Authenticator.from_file, path)
+    await asyncio.to_thread(auth.deregister_device)
 
 
 class AudibleHelper:
@@ -145,15 +200,27 @@ class AudibleHelper:
         client: AsyncClient,
         provider_domain: str,
         provider_instance: str,
+        provider: MusicProvider,
         logger: logging.Logger | None = None,
     ):
-        """Initialize the Audible Helper."""
+        """
+        Initialize the Audible Helper.
+
+        :param mass: The MusicAssistant instance.
+        :param client: An authenticated Audible API client.
+        :param provider_domain: Domain of the owning provider.
+        :param provider_instance: Instance id of the owning provider.
+        :param provider: The owning provider, used to report library items it had to skip.
+        :param logger: Logger to use, defaults to a module level logger.
+        """
         self.mass = mass
         self.client = client
         self.provider_domain = provider_domain
         self.provider_instance = provider_instance
+        self.provider = provider
         self.logger = logger or logging.getLogger("audible_helper")
         self._acr_cache: dict[tuple[str, MediaType], str] = {}
+        self.throttler = ThrottlerManager(rate_limit=API_RATE_LIMIT, period=API_RATE_PERIOD)
 
     async def _fetch_library_items(
         self,
@@ -230,13 +297,8 @@ class AudibleHelper:
             if cached_book is not None:
                 return self._parse_audiobook(cached_book)
             return self._parse_audiobook(audiobook_data)
-        except MediaNotFoundError as exc:
-            self.logger.warning(f"Skipping invalid audiobook: {exc}")
-            return None
-        except Exception as exc:
-            self.logger.warning(
-                f"Error processing audiobook {audiobook_data.get('asin', 'unknown')}: {exc}"
-            )
+        except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            self.provider.report_skipped_sync_item(MediaType.AUDIOBOOK, asin or None, exc)
             return None
 
     async def get_library(self) -> AsyncGenerator[Audiobook]:
@@ -320,8 +382,10 @@ class AudibleHelper:
                 duration = int(sum(chapter.get("length_ms", 0) for chapter in chapters_data) / 1000)
                 if duration > 0:
                     book.duration = duration
-            except Exception as exc:
-                self.logger.warning(f"Error calculating duration from chapters for {asin}: {exc}")
+            except (AttributeError, TypeError) as exc:
+                self.logger.warning(
+                    "Error calculating duration from chapters for %s: %s", asin, exc
+                )
 
         # Fetch resume position
         book.resume_position_ms = await self.get_last_position(asin=asin)
@@ -346,13 +410,14 @@ class AudibleHelper:
             if chapters:
                 try:
                     duration = int(sum(chapter.get("length_ms", 0) for chapter in chapters) / 1000)
-                except Exception as exc:
-                    self.logger.warning(f"Error calculating duration for ASIN {asin}: {exc}")
+                except (AttributeError, TypeError) as exc:
+                    self.logger.warning("Error calculating duration for ASIN %s: %s", asin, exc)
 
         try:
             # Podcasts use Mpeg (non-DRM MP3), audiobooks use HLS
             if media_type == MediaType.PODCAST_EPISODE:
-                playback_info = await self.client.post(
+                playback_info = await self._request(
+                    "post",
                     f"content/{asin}/licenserequest",
                     body={
                         "consumption_type": "Streaming",
@@ -361,7 +426,8 @@ class AudibleHelper:
                     },
                 )
             else:
-                playback_info = await self.client.post(
+                playback_info = await self._request(
+                    "post",
                     f"content/{asin}/licenserequest",
                     body={
                         "quality": "High",
@@ -379,8 +445,8 @@ class AudibleHelper:
 
             content_license = playback_info.get("content_license", {})
             if not content_license:
-                self.logger.error(f"No content_license in playback_info for ASIN {asin}")
-                raise ValueError(f"Missing content_license for ASIN {asin}")
+                self.logger.error("No content_license in playback_info for ASIN %s", asin)
+                raise ValueError(f"Missing content_license for ASIN {asin}")  # noqa: TRY301 - converted to ValueError below
 
             content_metadata = content_license.get("content_metadata", {})
             content_reference = content_metadata.get("content_reference", {})
@@ -388,8 +454,8 @@ class AudibleHelper:
 
             stream_url = content_license.get("license_response")
             if not stream_url:
-                self.logger.error(f"No license_response (stream URL) for ASIN {asin}")
-                raise ValueError(f"Missing stream URL for ASIN {asin}")
+                self.logger.error("No license_response (stream URL) for ASIN %s", asin)
+                raise ValueError(f"Missing stream URL for ASIN {asin}")  # noqa: TRY301 - converted to ValueError below
 
             acr = content_license.get("acr", "")
             if acr:
@@ -399,7 +465,7 @@ class AudibleHelper:
                 ContentType.MP3 if media_type == MediaType.PODCAST_EPISODE else ContentType.AAC
             )
         except Exception as exc:
-            self.logger.error(f"Error getting stream details for ASIN {asin}: {exc}")
+            self.logger.error("Error getting stream details for ASIN %s: %s", asin, exc)
             raise ValueError(f"Failed to get stream details: {exc}") from exc
 
         return StreamDetails(
@@ -437,17 +503,17 @@ class AudibleHelper:
                 )
 
                 if not response:
-                    self.logger.warning(f"Failed to get metadata for ASIN {asin}")
+                    self.logger.warning("Failed to get metadata for ASIN %s", asin)
                     return []
 
                 content_metadata = response.get("content_metadata")
                 if not content_metadata:
-                    self.logger.warning(f"No content_metadata for ASIN {asin}")
+                    self.logger.warning("No content_metadata for ASIN %s", asin)
                     return []
 
                 chapter_info = content_metadata.get("chapter_info")
                 if not chapter_info:
-                    self.logger.warning(f"No chapter_info for ASIN {asin}")
+                    self.logger.warning("No chapter_info for ASIN %s", asin)
                     return []
 
                 chapters_data = chapter_info.get("chapters") or []
@@ -458,8 +524,8 @@ class AudibleHelper:
                     provider=self.provider_instance,
                     category=CACHE_CATEGORY_CHAPTERS,
                 )
-            except Exception as exc:
-                self.logger.error(f"Error fetching chapters for ASIN {asin}: {exc}")
+            except (ProviderUnavailableError, RateLimited, AttributeError) as exc:
+                self.logger.error("Error fetching chapters for ASIN %s: %s", asin, exc)
                 chapters_data = []
 
         return chapters_data
@@ -553,25 +619,29 @@ class AudibleHelper:
                 acr = stream_details.data.get("acr")
 
             if not acr:
-                self.logger.warning(f"No ACR available for ASIN {asin}, cannot report position")
+                self.logger.warning("No ACR available for ASIN %s, cannot report position", asin)
                 return
 
-            await self.client.put(
-                f"lastpositions/{asin}", body={"acr": acr, "asin": asin, "position_ms": position_ms}
+            await self._request(
+                "put",
+                f"lastpositions/{asin}",
+                body={"acr": acr, "asin": asin, "position_ms": position_ms},
             )
 
-            self.logger.debug(f"Successfully reported position {position_ms}ms for ASIN {asin}")
+            self.logger.debug("Successfully reported position %sms for ASIN %s", position_ms, asin)
 
         except (KeyError, TypeError) as exc:
             self.logger.error(
-                f"Error accessing data while reporting position for ASIN {asin}: {exc}"
+                "Error accessing data while reporting position for ASIN %s: %s", asin, exc
             )
         except TimeoutError as exc:
-            self.logger.error(f"Timeout while reporting position for ASIN {asin}: {exc}")
+            self.logger.error("Timeout while reporting position for ASIN %s: %s", asin, exc)
         except ConnectionError as exc:
-            self.logger.error(f"Connection error while reporting position for ASIN {asin}: {exc}")
-        except Exception as exc:
-            self.logger.error(f"Unexpected error reporting position for ASIN {asin}: {exc}")
+            self.logger.error(
+                "Connection error while reporting position for ASIN %s: %s", asin, exc
+            )
+        except (audible.exceptions.RequestError, RetriesExhausted, RateLimited, ValueError) as exc:
+            self.logger.error("Unexpected error reporting position for ASIN %s: %s", asin, exc)
 
     async def get_audible_resume_position(self, asin: str) -> tuple[bool, int, datetime | None]:
         """
@@ -605,8 +675,8 @@ class AudibleHelper:
             )
         if not response:
             try:
-                response = await self.client.get(path, **kwargs)
-            except audible.exceptions.RequestError as exc:
+                response = await self._request("get", path, **kwargs)
+            except (audible.exceptions.RequestError, RetriesExhausted) as exc:
                 raise ProviderUnavailableError(
                     f"Audible API request failed for '{path}': {exc}"
                 ) from exc
@@ -721,7 +791,8 @@ class AudibleHelper:
         book.metadata.languages = UniqueList([audiobook_data.get("language") or ""])
         if release_date := audiobook_data.get("release_date"):
             with suppress(ValueError):
-                datetime.strptime(release_date, "%Y-%m-%d").astimezone(UTC)
+                parsed_date = datetime.strptime(release_date, "%Y-%m-%d").astimezone(UTC)
+                book.metadata.release_date = parsed_date
 
         # Set review if available
         reviews = audiobook_data.get("editorial_reviews", [])
@@ -734,7 +805,7 @@ class AudibleHelper:
         }
 
         # Add images
-        image_path = audiobook_data.get("product_images", {}).get("500")
+        image_path = (audiobook_data.get("product_images") or {}).get("500")
         book.metadata.images = UniqueList(self._create_images(image_path))
 
         # Chapters are not fetched during parsing - they are fetched lazily when streaming
@@ -758,13 +829,8 @@ class AudibleHelper:
             if cached_podcast is not None:
                 return self._parse_podcast(cached_podcast)
             return self._parse_podcast(podcast_data)
-        except MediaNotFoundError as exc:
-            self.logger.warning(f"Skipping invalid podcast: {exc}")
-            return None
-        except Exception as exc:
-            self.logger.warning(
-                f"Error processing podcast {podcast_data.get('asin', 'unknown')}: {exc}"
-            )
+        except (MediaNotFoundError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            self.provider.report_skipped_sync_item(MediaType.PODCAST, asin or None, exc)
             return None
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
@@ -844,7 +910,7 @@ class AudibleHelper:
 
         page = 1
         page_size = 50
-        position = 0
+        all_items: list[dict[str, Any]] = []
 
         while True:
             # Query for children of the podcast parent
@@ -861,18 +927,27 @@ class AudibleHelper:
             if not items:
                 break
 
-            for episode_data in items:
-                try:
-                    episode = self._parse_podcast_episode(episode_data, podcast, position)
-                    position += 1
-                    yield episode
-                except Exception as exc:
-                    asin = episode_data.get("asin", "unknown")
-                    self.logger.warning(f"Error parsing podcast episode {asin}: {exc}")
+            all_items.extend(items)
 
             page += 1
             if len(items) < page_size:
                 break
+
+        if all(ep.get("content_type") == SHOW_CONTENT_TYPE for ep in all_items):
+            # a legacy series is released in one go, so its publication timestamps record the
+            # ingestion rather than the episode order; the newest-first listing is all we have
+            positions = [len(all_items) - idx for idx in range(len(all_items))]
+        else:
+            # the API lists most shows newest-first but serialised ones oldest-first, so rank on
+            # the publication timestamp; release_date is date only and cannot separate episodes
+            # that a serialised show published on the same day
+            positions = rank_episodes_by_date([ep.get("publication_datetime") for ep in all_items])
+        for position, episode_data in zip(positions, all_items, strict=True):
+            try:
+                yield self._parse_podcast_episode(episode_data, podcast, position)
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                asin = episode_data.get("asin", "unknown")
+                self.logger.warning("Error parsing podcast episode %s: %s", asin, exc)
 
     async def get_podcast_episode(self, episode_asin: str) -> PodcastEpisode:
         """
@@ -949,10 +1024,10 @@ class AudibleHelper:
         # Set genres
         podcast.metadata.genres = {
             genre.replace("_", " ") for genre in (podcast_data.get("platinum_keywords") or [])
-        }
+        } or {DEFAULT_AUDIOBOOK_PODCAST_GENRE}
 
         # Add images
-        image_path = podcast_data.get("product_images", {}).get("500")
+        image_path = (podcast_data.get("product_images") or {}).get("500")
         podcast.metadata.images = UniqueList(self._create_images(image_path))
 
         return podcast
@@ -1032,8 +1107,12 @@ class AudibleHelper:
             )
         )
 
+        if publication_datetime := episode_data.get("publication_datetime"):
+            with suppress(TypeError, ValueError):
+                episode.metadata.release_date = from_iso_string(publication_datetime)
+
         # Add images
-        image_path = episode_data.get("product_images", {}).get("500")
+        image_path = (episode_data.get("product_images") or {}).get("500")
         episode.metadata.images = UniqueList(self._create_images(image_path))
 
         return episode
@@ -1182,6 +1261,24 @@ class AudibleHelper:
     async def deregister(self) -> None:
         """Deregister this provider from Audible."""
         await asyncio.to_thread(self.client.auth.deregister_device)
+
+    @throttle_with_retries
+    async def _request(self, /, method: str, path: str, **kwargs: Any) -> Any:
+        """
+        Send a request to the Audible API within the rate limit of the provider.
+
+        :param method: The HTTP method of the request: get, post or put.
+        :param path: The API path to request.
+        :param kwargs: Further arguments for the Audible client, such as query params or body.
+        :raises RetriesExhausted: When Audible keeps rate limiting the account.
+        """
+        try:
+            return await getattr(self.client, method)(path, **kwargs)
+        except audible.exceptions.RatelimitError as err:
+            raise RateLimited(
+                "Audible rate limit",
+                backoff_time=parse_retry_after(err.response.headers.get("Retry-After")),
+            ) from err
 
 
 def _html_to_txt(html_text: str) -> str:

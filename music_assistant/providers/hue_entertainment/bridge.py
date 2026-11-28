@@ -1,122 +1,120 @@
 """
-Hue Entertainment bridge — connects as a Sendspin visualizer client.
+Hue Entertainment bridge — in-process Sendspin visualizer client.
 
-Instead of being a server-side role in the PushStream (which delivers
-audio 30 seconds ahead of playback), we connect as a Sendspin WebSocket
-client with the visualizer role. The server computes visualization data
-(FFT, loudness, spectrum) and delivers it at the right playback time
-through the connection layer's built-in scheduling.
+Each light target registers as an external Sendspin client whose
+bridge roles run the server's visualizer feature extraction on the group's
+audio and receive color palette updates directly — no WebSocket involved.
+The analyzer queues features by playback timestamp, converts them to light
+colors at render time, and streams them to the target's lights.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from aiosendspin.client import SendspinClient
-from aiosendspin.models import Roles
+from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.core import DeviceInfo as SendspinDeviceInfo
-from aiosendspin.models.core import ServerStatePayload
 from aiosendspin.models.types import UndefinedField
 from aiosendspin.models.visualizer import (
-    BeatTiming,
     ClientHelloVisualizerSpectrum,
     ClientHelloVisualizerSupport,
-    VisualizerFrame,
+    VisualizerStatePayload,
 )
-from hue_entertainment import EntertainmentSession
+from hue_entertainment import LightColorCommand
 from music_assistant_models.enums import PlayerType
 
-from .analyzer import HueAudioAnalyzer
+from music_assistant.providers.sendspin.bridge_role import (
+    COLOR_BRIDGE_ROLE_ID,
+    VISUALIZER_BRIDGE_ROLE_ID,
+    BridgeColorRole,
+    BridgeVisualizerRole,
+)
+from music_assistant.providers.sendspin_lights.analyzer import AudioAnalyzer
+
 from .constants import (
-    CONF_BRIGHTNESS,
-    CONF_CLIENTKEY,
-    CONF_COLOR_MODE,
-    CONF_HUE_LATENCY_MS,
-    CONF_USERNAME,
-    DEFAULT_HUE_LATENCY_MS,
+    PALETTE_CEILING,
     SPECTRUM_BINS,
     SPECTRUM_F_MAX,
     SPECTRUM_F_MIN,
     SPECTRUM_SCALE,
 )
+from .settings import get_brightness, get_color_mode, get_hue_latency_ms
+from .targets import TargetUnavailableError
 
 if TYPE_CHECKING:
-    from hue_entertainment import EntertainmentArea
+    from aiosendspin.models.core import ServerStatePayload
+    from aiosendspin.models.visualizer import BeatTiming
+    from aiosendspin.server import (
+        ExternalStreamStartRequest,
+        SendspinClient,
+        SendspinServer,
+    )
+    from aiosendspin.server.roles.visualizer.features import ExtractedFrame
 
     from music_assistant.providers.sendspin.provider import SendspinProvider
 
     from .provider import HueEntertainmentProvider
+    from .targets import LightTarget
 
 LOGGER = logging.getLogger(__name__)
-
-SENDSPIN_PORT = 8927
 
 # Hue Entertainment streams comfortably accept ~30 Hz updates over DTLS.
 _RENDER_RATE_HZ = 30
 _RENDER_PERIOD_S = 1.0 / _RENDER_RATE_HZ
-# Visualizer frame rate requested from the Sendspin server. Bridge filters
-# (channel rise/decay, bass baseline) are tuned for ~20 Hz spectrum input; the
-# DTLS render loop runs faster and interpolates.
+# Visualizer feature rate requested from the extraction pipeline. Bridge
+# filters (channel rise/decay, bass baseline) are tuned for ~20 Hz spectrum
+# input; the DTLS render loop runs faster and interpolates.
 _VISUALIZER_RATE_HZ = 20
+
+# Session start retries when the bridge is slow to complete the DTLS handshake.
+_ENTERTAINMENT_START_ATTEMPTS = 6
+_ENTERTAINMENT_START_BACKOFF_S = 1.5
 
 
 class HueEntertainmentBridge:
     """
-    Manages the Hue Entertainment bridge for a single entertainment area.
+    Manages the Hue Entertainment bridge for a single light target.
 
-    Connects to the local Sendspin server as a visualizer client, receives
-    pre-computed visualization data at the correct playback time, converts
-    it to light colors, and streams to the Hue bridge over DTLS.
+    Registers with the local Sendspin server as an external visualizer
+    client, receives extracted visualization features keyed to playback
+    time, converts them to light colors, and streams them to the target.
     """
 
     def __init__(
         self,
         provider: HueEntertainmentProvider,
-        area: EntertainmentArea,
+        target: LightTarget,
+        sendspin_server: SendspinServer,
     ) -> None:
         """Initialize the bridge."""
         self.provider = provider
         self.mass = provider.mass
-        self.area = area
-        self.logger = LOGGER.getChild(f"bridge.{area.name}")
+        self.target = target
+        self.sendspin_server = sendspin_server
+        self.logger = LOGGER.getChild(f"bridge.{target.name}")
 
-        self._session: EntertainmentSession | None = None
-        self._analyzer: HueAudioAnalyzer | None = None
+        self._analyzer: AudioAnalyzer | None = None
         self._sendspin_client: SendspinClient | None = None
-        self._client_task: asyncio.Task[None] | None = None
         self._is_streaming = False
-        self._unsubscribe_viz: Callable[[], None] | None = None
-        self._unsubscribe_color: Callable[[], None] | None = None
         self._stop_debounce_task: asyncio.Task[None] | None = None
         self._start_task: asyncio.Task[None] | None = None
         self._render_handle: asyncio.TimerHandle | None = None
         self._entertainment_starting: bool = False
-        self._hue_latency_us: int = (
-            int(
-                float(
-                    str(
-                        self.provider.config.get_value(CONF_HUE_LATENCY_MS)
-                        or DEFAULT_HUE_LATENCY_MS
-                    )
-                )
-            )
-            * 1000
-        )
+        self._hue_latency_us: int = get_hue_latency_ms(self.provider.config) * 1000
 
     async def start(self) -> None:
-        """Start the bridge — connect as a Sendspin visualizer client."""
-        self._analyzer = HueAudioAnalyzer(
-            channels=self.area.channels,
-            color_mode=str(self.provider.config.get_value(CONF_COLOR_MODE) or "smooth"),
-            brightness=int(float(str(self.provider.config.get_value(CONF_BRIGHTNESS) or 100))),
+        """Start the bridge — register as an in-process Sendspin visualizer client."""
+        self._analyzer = AudioAnalyzer(
+            channels=self.target.channels,
+            color_mode=get_color_mode(self.provider.config),
+            brightness=get_brightness(self.provider.config),
+            palette_ceiling=PALETTE_CEILING,
         )
 
-        # Create Sendspin client with visualizer role
-        client_id = f"hue-{self.area.id.replace('-', '')[:16]}"
+        client_id = self.target.client_id
 
         # Register this client as a LIGHT player type with the Sendspin provider
         # so the resulting player shows up correctly in the UI
@@ -124,78 +122,82 @@ class HueEntertainmentBridge:
         if sendspin_prov:
             sendspin_prov.register_bridge_player_type(client_id, PlayerType.LIGHT)
 
-        self._sendspin_client = SendspinClient(
+        # Beat + small bundle of periodic features. Each periodic frame
+        # is ~20-30 bytes; one second's worth fits comfortably under
+        # the buffer cap below.
+        support = ClientHelloVisualizerSupport(buffer_capacity=2048)
+        request = VisualizerStatePayload(
+            rate_max=_VISUALIZER_RATE_HZ,
+            # Peaks requested as a fallback for when beats aren't computed yet.
+            types=["beat", "peak", "spectrum"],
+            spectrum=ClientHelloVisualizerSpectrum(
+                n_disp_bins=SPECTRUM_BINS,
+                scale=SPECTRUM_SCALE,
+                f_min=SPECTRUM_F_MIN,
+                f_max=SPECTRUM_F_MAX,
+            ),
+        )
+        hello = ClientHelloPayload(
             client_id=client_id,
-            client_name=f"Hue: {self.area.name}",
-            roles=[Roles.VISUALIZER, Roles.COLOR],
+            name=f"Hue: {self.target.name}",
+            version=1,
+            supported_roles=[VISUALIZER_BRIDGE_ROLE_ID, COLOR_BRIDGE_ROLE_ID],
             device_info=SendspinDeviceInfo(
                 manufacturer="Signify",
-                product_name="Hue Entertainment Area",
+                product_name=self.target.product_name,
             ),
-            visualizer_support=ClientHelloVisualizerSupport(
-                # Beat + small bundle of periodic features. Each periodic frame
-                # is ~20-30 bytes; one second's worth fits comfortably under
-                # the buffer cap below.
-                buffer_capacity=2048,
-                rate_max=_VISUALIZER_RATE_HZ,
-                # Peaks requested as a fallback for when beats aren't computed yet.
-                types=["beat", "peak", "spectrum"],
-                spectrum=ClientHelloVisualizerSpectrum(
-                    n_disp_bins=SPECTRUM_BINS,
-                    scale=SPECTRUM_SCALE,
-                    f_min=SPECTRUM_F_MIN,
-                    f_max=SPECTRUM_F_MAX,
-                ),
-            ),
+            visualizer_support=support,
+        )
+        self._sendspin_client = self.sendspin_server.register_external_player(
+            hello, on_stream_start=self._on_external_stream_start
         )
 
-        self._unsubscribe_viz = self._sendspin_client.add_visualizer_listener(
-            self._on_visualizer_frames
-        )
-        self._unsubscribe_color = self._sendspin_client.add_color_listener(self._on_color)
-        self._sendspin_client.add_stream_start_listener(self._on_stream_start)
-        self._sendspin_client.add_stream_end_listener(self._on_stream_end)
-
-        # Connect to local Sendspin server
-        self._client_task = self.mass.create_task(self._run_client())
+        if viz_roles := self._sendspin_client.roles_by_family("visualizer"):
+            viz_role = cast("BridgeVisualizerRole", viz_roles[0])
+            viz_role.set_callbacks(
+                on_frame=self._on_visualizer_frame,
+                on_beats=self._on_beats,
+                on_beats_clear=self._on_beats_clear,
+                on_stream_start=self._on_stream_start,
+                on_stream_clear=self._on_stream_clear,
+                on_stream_end=self._on_stream_end,
+            )
+            viz_role.setup_visualizer(request)
+        if color_roles := self._sendspin_client.roles_by_family("color"):
+            color_role = cast("BridgeColorRole", color_roles[0])
+            color_role.set_callbacks(on_color=self._on_color)
+        # Subscribes the roles to the group's visualizer/color group roles,
+        # which beat schedules and palette updates flow through.
+        self._sendspin_client.attach_preinitialized_roles()
 
         self.logger.info(
-            "Hue bridge started for area '%s' (%d channels)",
-            self.area.name,
-            len(self.area.channels),
+            "Hue bridge started for '%s' (%d channels)",
+            self.target.name,
+            len(self.target.channels),
         )
         self.logger.debug(
-            "Hue bridge channels for area '%s': %s",
-            self.area.name,
+            "Hue bridge channels for '%s': %s",
+            self.target.name,
             [
                 f"id={c.channel_id} svc={c.service_id} name={c.name} pos={c.position}"
-                for c in self.area.channels
+                for c in self.target.channels
             ],
         )
 
     async def stop(self) -> None:
         """Stop the bridge."""
         self._cancel_render_loop()
-        if self._unsubscribe_viz:
-            self._unsubscribe_viz()
-            self._unsubscribe_viz = None
-        if self._unsubscribe_color:
-            self._unsubscribe_color()
-            self._unsubscribe_color = None
-
-        if self._client_task and not self._client_task.done():
-            self._client_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._client_task
-            self._client_task = None
-
-        if self._sendspin_client and self._sendspin_client.connected:
-            await self._sendspin_client.disconnect()
-        self._sendspin_client = None
-
-        # Cancel an in-flight start so it can't adopt a session after we stop.
         if self._stop_debounce_task and not self._stop_debounce_task.done():
             self._stop_debounce_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._stop_debounce_task
+        self._stop_debounce_task = None
+
+        if self._sendspin_client:
+            await self.sendspin_server.remove_client(self._sendspin_client.client_id)
+            self._sendspin_client = None
+
+        # Cancel an in-flight start so it can't adopt a session after we stop.
         if self._start_task and not self._start_task.done():
             self._start_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -203,7 +205,7 @@ class HueEntertainmentBridge:
         self._start_task = None
 
         await self._stop_entertainment()
-        self.logger.debug("Hue bridge stopped for area '%s'", self.area.name)
+        self.logger.debug("Hue bridge stopped for '%s'", self.target.name)
 
     def update_settings(
         self,
@@ -220,88 +222,68 @@ class HueEntertainmentBridge:
         if hue_latency_ms is not None:
             self._hue_latency_us = hue_latency_ms * 1000
 
-    async def _run_client(self) -> None:
-        """Connect to the Sendspin server and stay connected."""
-        try:
-            assert self._sendspin_client is not None
-            bind_ip = self.mass.streams.bind_ip
-            ws_url = f"ws://{bind_ip}:{SENDSPIN_PORT}/sendspin"
-            await self._sendspin_client.connect(ws_url)
-            self.logger.info("Connected to Sendspin server as visualizer client")
-
-            # Keep alive until stopped — entertainment mode starts on first viz frame
-            while self._sendspin_client and self._sendspin_client.connected:
-                await asyncio.sleep(1.0)
-
-        except asyncio.CancelledError:
-            pass
-        except Exception as err:
-            self.logger.error("Sendspin client error: %s", err)
-        finally:
-            await self._stop_entertainment()
-
     async def _start_entertainment(self) -> None:
-        """Activate entertainment mode and open the Hue stream, with retry."""
-        hue_api = self.provider.hue_api
-        if hue_api is None:
-            self._entertainment_starting = False
-            return
-
-        # idle_timeout=0: teardown is driven by the Sendspin stream start/end
-        # events below, not by the session's own inactivity monitor. The session
-        # stops any other active area on start (the bridge only allows one).
-        session = EntertainmentSession(
-            hue_api.host,
-            str(self.provider.config.get_value(CONF_USERNAME) or ""),
-            str(self.provider.config.get_value(CONF_CLIENTKEY) or ""),
-            idle_timeout=0,
-        )
-        # The session is only handed off to self._session once it is streaming;
-        # until then it is closed in the finally so a failed - or cancelled -
-        # start never leaks the DTLS sender thread or leaves the bridge's
-        # entertainment stream active.
+        """Open the target's stream, with retry."""
+        # The target is only treated as streaming once its start succeeded; until
+        # then it is closed in the finally so a failed - or cancelled - start never
+        # leaks the stream or leaves the lights in entertainment mode.
         adopted = False
         try:
-            for attempt in range(3):
+            for attempt in range(_ENTERTAINMENT_START_ATTEMPTS):
                 try:
-                    await session.start(self.area.id)
-                    self._session = session
+                    await self.target.start()
                     adopted = True
                     self._is_streaming = True
                     self._start_render_loop()
-                    self.logger.info("Entertainment streaming active for area '%s'", self.area.name)
+                    # a target that waits for busy lamps, or was taken over, logs that itself
+                    if self.target.is_streaming:
+                        self.logger.info(
+                            "Entertainment streaming active for '%s'", self.target.name
+                        )
                     return
-                except Exception as err:
+                except TargetUnavailableError as err:
+                    self.logger.error(
+                        "Cannot start entertainment for '%s': %s", self.target.name, err
+                    )
+                    return
+                except Exception as err:  # noqa: BLE001 - any other failure is retried
                     self.logger.warning(
                         "Entertainment start attempt %d failed for '%s': %s",
                         attempt + 1,
-                        self.area.name,
+                        self.target.name,
                         err,
                     )
-                    if attempt < 2:
-                        await asyncio.sleep(0.5)
+                    if attempt + 1 < _ENTERTAINMENT_START_ATTEMPTS:
+                        await asyncio.sleep(_ENTERTAINMENT_START_BACKOFF_S)
 
             self.logger.error(
-                "Failed to start entertainment for '%s' after 3 attempts", self.area.name
+                "Failed to start entertainment for '%s' after %d attempts",
+                self.target.name,
+                _ENTERTAINMENT_START_ATTEMPTS,
             )
         finally:
             self._entertainment_starting = False
             if not adopted:
-                await session.aclose()
+                await self.target.aclose()
 
     async def _stop_entertainment(self) -> None:
-        """Stop the Hue stream and deactivate entertainment mode."""
+        """Stop the target's stream and restore its lights."""
         self._is_streaming = False
         self._entertainment_starting = False
         self._cancel_render_loop()
         if self._analyzer is not None:
             self._analyzer.clear_beats()
-        if self._session is not None:
-            with suppress(Exception):
-                await self._session.aclose()
-            self._session = None
+        await self.target.aclose()
 
-    def _on_stream_start(self, message: object) -> None:
+    def _on_external_stream_start(self, request: ExternalStreamStartRequest) -> None:
+        """Handle playback dialing this client."""
+        self.logger.debug(
+            "Sendspin stream start request for '%s' (reason=%s)",
+            self.target.name,
+            request.connection_reason,
+        )
+
+    def _on_stream_start(self) -> None:
         """Handle stream start — start entertainment mode + DTLS proactively."""
         # Cancel any pending stop from a previous stream end (track transition)
         if self._stop_debounce_task and not self._stop_debounce_task.done():
@@ -309,56 +291,63 @@ class HueEntertainmentBridge:
             self._stop_debounce_task = None
         if not self._is_streaming and not self._entertainment_starting:
             self._entertainment_starting = True
-            self.logger.info("Stream starting for area '%s', connecting DTLS...", self.area.name)
+            self.logger.info("Stream starting for '%s', connecting...", self.target.name)
             self._start_task = self.mass.create_task(self._start_entertainment())
 
-    def _on_stream_end(self, roles: list[str] | None) -> None:
+    def _on_stream_end(self) -> None:
         """Handle stream end — debounce to survive track transitions."""
-        if not (roles and "visualizer" in roles):
-            return
         # Also act while a start is still in flight: the stream can end before
-        # session.start() completes, and that late start would otherwise adopt a
-        # session that streams forever (idle_timeout=0).
+        # the target's start() completes, and that late start would otherwise leave
+        # a stream that runs forever.
         starting = self._start_task is not None and not self._start_task.done()
         if self._is_streaming or starting:
             if self._stop_debounce_task and not self._stop_debounce_task.done():
                 self._stop_debounce_task.cancel()
             self._stop_debounce_task = self.mass.create_task(self._debounced_stop())
 
+    def _on_stream_clear(self) -> None:
+        """Handle seek — queued analyzer state belongs to pre-seek audio, drop it."""
+        if self._analyzer is not None:
+            self._analyzer.clear_beats()
+
     async def _debounced_stop(self) -> None:
         """Wait briefly before stopping — a new stream may start (track change)."""
         await asyncio.sleep(2.0)
         # Cancel a still-running start first (its finally closes the not-yet-adopted
-        # session); if the start already completed, tear the live session down.
+        # target); if the start already completed, tear the live stream down.
         if self._start_task is not None and not self._start_task.done():
             self._start_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._start_task
         if self._is_streaming:
-            self.logger.info("Visualizer stream ended for area '%s'", self.area.name)
+            self.logger.info("Visualizer stream ended for '%s'", self.target.name)
             await self._stop_entertainment()
 
-    def _on_visualizer_frames(self, frames: list[VisualizerFrame]) -> None:
-        """
-        Forward periodic samples, onset peaks, and beat events to the analyzer.
-
-        Frames carrying ``is_downbeat`` are beats. The rest carry spectrum and peak data.
-        """
-        if not self._is_streaming or self._analyzer is None:
+    def _on_visualizer_frame(self, frame: ExtractedFrame) -> None:
+        """Queue spectrum and onset-peak features for the renderer."""
+        # Frames arrive ahead of the playhead (in-process delivery follows the audio push);
+        # the analyzer queues them by timestamp and drains at render time. Gated so the
+        # queues only fill while the lights are up or coming up: a lost stream or a parked
+        # Zigbee target skips the render that drains them.
+        if self._analyzer is None or not (self.target.is_streaming or self._entertainment_starting):
             return
-        beats: list[BeatTiming] = []
-        for frame in frames:
-            if frame.is_downbeat is not None:
-                beats.append(
-                    BeatTiming(timestamp_us=frame.timestamp_us, is_downbeat=frame.is_downbeat)
-                )
-                continue
-            if frame.spectrum is not None:
-                self._analyzer.apply_spectrum(frame.spectrum, frame.timestamp_us)
-            if frame.peak_strength is not None:
-                self._analyzer.apply_peak(frame.peak_strength, frame.timestamp_us)
-        if beats:
+        if frame.spectrum is not None:
+            self._analyzer.apply_spectrum(frame.spectrum.tolist(), frame.timestamp_us)
+        if frame.peak is not None:
+            self._analyzer.apply_peak(frame.peak, frame.timestamp_us)
+
+    def _on_beats(self, beats: list[BeatTiming]) -> None:
+        """Append a beat schedule segment."""
+        # Not gated on streaming: the schedule lands once per track and may arrive while
+        # DTLS is still connecting; the renderer prunes past beats and track changes
+        # replace the schedule.
+        if self._analyzer is not None:
             self._analyzer.push_beats(beats)
+
+    def _on_beats_clear(self) -> None:
+        """Drop the beat schedule (a track change re-pushes a fresh one)."""
+        if self._analyzer is not None:
+            self._analyzer.clear_beat_schedule()
 
     def _on_color(self, payload: ServerStatePayload) -> None:
         """Forward color palette updates from the Sendspin server to the analyzer."""
@@ -400,32 +389,26 @@ class HueEntertainmentBridge:
         if not self._is_streaming:
             return
         try:
-            # Skip this tick when not ready (client/DTLS down) but keep the loop
+            # Skip this tick when not ready (stream down) but keep the loop
             # alive so it recovers once the connection is back.
-            if (
-                self._analyzer is not None
-                and self._sendspin_client is not None
-                and self._session is not None
-                and self._session.is_streaming
-            ):
-                client_now = int(self.mass.loop.time() * 1_000_000)
-                # Render slightly ahead of the playhead to compensate for Hue+DTLS lag.
-                server_now = self._sendspin_client.compute_server_time(
-                    client_now + self._hue_latency_us
-                )
-                commands = self._analyzer.render(server_now)
-                if commands:
-                    self._session.send(commands)
+            if self._analyzer is not None and self.target.is_streaming:
+                # Render slightly ahead of the playhead to compensate for the light lag.
+                server_now = self.sendspin_server.clock.now_us() + self._hue_latency_us
+                colors = self._analyzer.render(server_now)
+                if colors:
+                    self.target.send(
+                        [LightColorCommand(c.channel_id, c.red, c.green, c.blue) for c in colors]
+                    )
         except Exception:
             # One bad tick must not kill the loop: log and reschedule below.
-            self.logger.exception("Hue render tick failed for area '%s'", self.area.name)
+            self.logger.exception("Hue render tick failed for '%s'", self.target.name)
         finally:
             if self._is_streaming:
                 self._render_handle = self.mass.loop.call_later(_RENDER_PERIOD_S, self._render_tick)
 
 
 class HueEntertainmentBridgeManager:
-    """Manages Hue Entertainment bridges for all entertainment areas."""
+    """Manages Hue Entertainment bridges for all light targets."""
 
     def __init__(self, provider: HueEntertainmentProvider) -> None:
         """Initialize the bridge manager."""
@@ -434,33 +417,46 @@ class HueEntertainmentBridgeManager:
         self.logger = LOGGER.getChild("bridge_manager")
         self._bridges: dict[str, HueEntertainmentBridge] = {}
 
-    async def setup_bridges(self, areas: list[EntertainmentArea]) -> None:
-        """Set up bridges for all entertainment areas."""
-        # Remove bridges for areas that no longer exist
-        current_ids = {area.id for area in areas}
-        for area_id in list(self._bridges.keys()):
-            if area_id not in current_ids:
-                bridge = self._bridges.pop(area_id)
+    @property
+    def sendspin_server(self) -> SendspinServer | None:
+        """Get the Sendspin server if available."""
+        provider = cast("SendspinProvider | None", self.mass.get_provider("sendspin"))
+        if provider is not None:
+            return provider.server_api
+        return None
+
+    async def setup_bridges(self, targets: list[LightTarget]) -> None:
+        """Set up bridges for all light targets."""
+        sendspin_server = self.sendspin_server
+        if sendspin_server is None:
+            self.logger.warning("Sendspin provider not available, cannot set up Hue bridges")
+            return
+
+        # Remove bridges for targets that no longer exist
+        current_ids = {target.client_id for target in targets}
+        for client_id in list(self._bridges.keys()):
+            if client_id not in current_ids:
+                bridge = self._bridges.pop(client_id)
                 with suppress(Exception):
                     await bridge.stop()
 
-        for area in areas:
-            if area.id in self._bridges:
+        for target in targets:
+            if target.client_id in self._bridges:
                 continue
-            if not area.channels:
+            if not target.channels:
                 continue
 
-            bridge = HueEntertainmentBridge(self.provider, area)
+            bridge = HueEntertainmentBridge(self.provider, target, sendspin_server)
             try:
                 await bridge.start()
-            except Exception:
-                self.logger.warning("Failed to start bridge for area '%s'", area.name)
+            except Exception:  # noqa: BLE001 - one failing bridge must not stop the others
+                self.logger.warning("Failed to start bridge for '%s'", target.name)
                 with suppress(Exception):
                     await bridge.stop()
                 continue
 
-            self._bridges[area.id] = bridge
-            self.logger.info("Bridge created for Hue area '%s'", area.name)
+            self._bridges[target.client_id] = bridge
+            self.logger.info("Bridge created for '%s'", target.name)
 
     def update_settings(
         self,

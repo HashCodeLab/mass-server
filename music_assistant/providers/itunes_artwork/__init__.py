@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+from json import JSONDecodeError
 from typing import TYPE_CHECKING
 
-import aiohttp.client_exceptions
+import aiohttp
 from music_assistant_models.enums import ExternalID, ImageType, ProviderFeature
+from music_assistant_models.errors import RateLimited, ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import MediaItemImage, MediaItemMetadata, UniqueList
 
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.external_ids import barcode_to_upc
+from music_assistant.helpers.throttle_retry import (
+    ThrottlerManager,
+    parse_retry_after,
+    throttle_with_retries,
+)
 from music_assistant.models.metadata_provider import MetadataProvider
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry, ConfigValueType, ProviderConfig
+    from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
     from music_assistant_models.media_items import Album
     from music_assistant_models.provider import ProviderManifest
 
@@ -24,22 +32,8 @@ SUPPORTED_FEATURES = {
 }
 
 ITUNES_LOOKUP_URL = "https://itunes.apple.com/lookup"
-
-
-async def get_config_entries(
-    mass: MusicAssistant,  # noqa: ARG001
-    instance_id: str | None = None,  # noqa: ARG001
-    action: str | None = None,  # noqa: ARG001
-    values: dict[str, ConfigValueType] | None = None,  # noqa: ARG001
-) -> tuple[ConfigEntry, ...]:
-    """
-    Return Config entries to setup this provider.
-
-    :param instance_id: id of an existing provider instance (None if new instance setup).
-    :param action: [optional] action key called from config entries UI.
-    :param values: the (intermediate) raw values for config entries sent with the action.
-    """
-    return ()
+# iTunes answers a client that exceeds its rate limit with a 403 (sometimes a 429)
+RATE_LIMIT_STATUSES = (403, 429)
 
 
 async def setup(
@@ -56,10 +50,23 @@ class ITunesArtworkMetadataProvider(MetadataProvider):
     Fetches high-resolution album artwork from the iTunes catalog using UPC barcode lookup.
     """
 
+    # Apple documents the Search API as limited to approximately 20 calls per minute
+    # an artwork lookup must not hang on retries: two attempts, then it gives up
+    throttler = ThrottlerManager(rate_limit=20, period=60, retry_attempts=2, initial_backoff=2)
+
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """Return Config entries to setup this provider."""
+        return ()
+
     @property
     def priority(self) -> int:
         """Priority for this provider (lower = more preferred)."""
         return 30
+
+    @property
+    def rate_limited(self) -> bool:
+        """Whether iTunes is currently holding requests back with a rate limit."""
+        return self.throttler.cooldown_remaining > 0
 
     async def get_album_metadata(self, album: Album) -> MediaItemMetadata | None:
         """
@@ -93,31 +100,27 @@ class ITunesArtworkMetadataProvider(MetadataProvider):
         )
 
     @use_cache(86400 * 30)
+    @throttle_with_retries
     async def _get_artwork_url(self, barcode: str) -> str | None:
         """
         Look up album artwork URL from iTunes by UPC barcode.
 
         :param barcode: UPC/EAN barcode for the album.
         """
-        # iTunes expects a UPC (12 digits), strip leading zero from EAN-13 if present
-        upc = barcode.lstrip("0").zfill(12) if len(barcode) == 13 else barcode
+        upc = barcode_to_upc(barcode)
         try:
             async with self.mass.http_session.get(
                 ITUNES_LOOKUP_URL, params={"upc": upc}
             ) as response:
-                if response.status != 200:
-                    self.logger.debug(
-                        "iTunes lookup failed for barcode %s (status %d)", barcode, response.status
-                    )
-                    return None
+                if response.status in RATE_LIMIT_STATUSES:
+                    backoff_time = parse_retry_after(response.headers.get("Retry-After"))
+                    raise RateLimited("iTunes rate limit", backoff_time=backoff_time)
+                response.raise_for_status()
                 data = await response.json(content_type=None)
-        except (
-            aiohttp.client_exceptions.ClientConnectorError,
-            aiohttp.client_exceptions.ServerDisconnectedError,
-            TimeoutError,
-        ):
-            self.logger.debug("Failed to connect to iTunes API for barcode %s", barcode)
-            return None
+        except (aiohttp.ClientError, TimeoutError, JSONDecodeError) as err:
+            # non-2xx / network / parse failure is transient — surface it as
+            # ResourceTemporarilyUnavailable so callers degrade instead of caching "no artwork"
+            raise ResourceTemporarilyUnavailable("iTunes request failed") from err
 
         if not data.get("resultCount"):
             self.logger.debug("No results from iTunes for barcode %s", barcode)

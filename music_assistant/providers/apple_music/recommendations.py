@@ -3,25 +3,28 @@
 from __future__ import annotations
 
 import hashlib
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from aiohttp import ClientResponseError
-from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Artist,
     ItemMapping,
-    Playlist,
+    Radio,
     RecommendationFolder,
     Track,
 )
 
 from music_assistant.controllers.cache import use_cache
 
-from .parsers import parse_artist, parse_station_as_playlist, parse_track
+from .constants import PARSED_ITEM_CACHE_CHECKSUM
+from .parsers import parse_artist, parse_station, parse_track
 
 if TYPE_CHECKING:
     from .provider import AppleMusicProvider
+
+# stations looked up per request when resolving the unnamed stations of the recommendations
+_STATION_BATCH_SIZE = 25
 
 
 def _slugify_title(title: str) -> str:
@@ -49,36 +52,31 @@ class AppleMusicRecommendationManager:
 
     @use_cache(3600 * 24, allow_expired_cache=True)
     async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
-        """Retrieve a dynamic list of tracks based on the provided item."""
-        # Apple Music only provides ~2 tracks per call, cap at 6 to avoid flooding the API.
-        limit = min(limit, 6)
+        """
+        Retrieve tracks similar to the provided track.
+
+        :param prov_track_id: The Apple Music track ID.
+        :param limit: Maximum number of tracks to return.
+        """
+        if limit <= 0:
+            return []
         endpoint = f"me/stations/next-tracks/ra.{prov_track_id}"
-        found_tracks: list[Track] = []
-        while len(found_tracks) < limit:
-            try:
-                response = await self.api.post_data(endpoint, include="artists")
-            except ClientResponseError as err:
-                if err.status == 500:
-                    self.logger.debug(
-                        "Similar tracks unavailable for %s (%s)", prov_track_id, endpoint
-                    )
-                    break
-                raise
-            if not response or not response.get("data"):
-                break
-            track_ids = [track["id"] for track in response["data"] if track and track["id"]]
-            rating_response = await self.api.get_ratings(track_ids, MediaType.TRACK)
-            for track in response["data"]:
-                if track and track["id"]:
-                    found_tracks.append(
-                        parse_track(self.provider, track, rating_response.get(track["id"]))
-                    )
-        return found_tracks
+        try:
+            response = await self.api.post_data(endpoint, include="artists")
+        except ClientResponseError as err:
+            if err.status == 500:
+                self.logger.debug("Similar tracks unavailable for %s (%s)", prov_track_id, endpoint)
+                return []
+            raise
+        if not response:
+            return []
+        tracks = [track for track in response.get("data", []) if track and track.get("id")][:limit]
+        return [parse_track(self.provider, track) for track in tracks]
 
     @use_cache(3600 * 24)
     async def get_similar_artists(self, prov_artist_id: str, limit: int = 25) -> list[Artist]:
         """Retrieve a list of artists similar to the provided artist via Apple Music similar-artists view."""
-        storefront = self.provider._storefront
+        storefront = self.provider.storefront
         response = await self.api.get_data(
             f"catalog/{storefront}/artists/{prov_artist_id}",
             views="similar-artists",
@@ -94,26 +92,26 @@ class AppleMusicRecommendationManager:
                 artists.append(parsed)
         return artists
 
-    async def get_station_playlist(self, station_id: str) -> Playlist:
-        """Fetch name and artwork for a radio station and return it as a dynamic Playlist."""
+    @use_cache(3600 * 24, cache_checksum=PARSED_ITEM_CACHE_CHECKSUM)
+    async def get_station(self, station_id: str) -> Radio:
+        """Fetch name and artwork for a radio station and return it as a Radio."""
         try:
             station_response = await self.api.get_data(
-                f"catalog/{self.provider._storefront}/stations/{station_id}"
+                f"catalog/{self.provider.storefront}/stations/{station_id}"
             )
             station_obj = station_response["data"][0]
             station_obj["id"] = station_id
-            return parse_station_as_playlist(self.provider, station_obj)
+            return parse_station(self.provider, station_obj)
         except MediaNotFoundError, KeyError, IndexError:
-            return parse_station_as_playlist(self.provider, {"id": station_id})
+            return parse_station(self.provider, {"id": station_id})
 
-    @use_cache(3600)
     async def get_personal_recommendations(self) -> list[RecommendationFolder]:
         """Fetch personal recommendations grouped into folders by section title."""
         response = await self.api.get_data(
             "me/recommendations?include[personal-recommendation]=contents"
         )
         seen: set[str] = set()
-        folders: dict[str, RecommendationFolder] = {}
+        entries: list[tuple[str, dict[str, Any]]] = []
         # Reset maps so stale entries from previous fetches are not kept.
         self._station_id_to_name.clear()
         self._station_name_to_id.clear()
@@ -131,27 +129,32 @@ class AppleMusicRecommendationManager:
                 station_id = item.get("id")
                 if not station_id or station_id in seen:
                     continue
-                attributes = item.get("attributes", {})
-                if attributes.get("isLive", False):
-                    # Live broadcast stations require Widevine DRM; skip them.
+                if item.get("attributes", {}).get("isLive", False):
+                    # the live stations have their own listing in browse
                     continue
                 seen.add(station_id)
-                if attributes.get("name"):
-                    playlist = parse_station_as_playlist(self.provider, item)
-                else:
-                    playlist = await self.provider.get_playlist(station_id)
-                    if playlist.name == station_id:
-                        continue
-                if playlist.name and playlist.name != station_id:
-                    self._station_id_to_name[station_id] = playlist.name
-                    self._station_name_to_id[playlist.name] = station_id
-                if title not in folders:
-                    folders[title] = RecommendationFolder(
-                        item_id=_slugify_title(title),
-                        provider=self.provider.instance_id,
-                        name=title,
-                    )
-                folders[title].items.append(playlist)
+                entries.append((title, item))
+        unnamed = [item["id"] for _, item in entries if not item.get("attributes", {}).get("name")]
+        fetched = await self._get_stations(unnamed)
+        folders: dict[str, RecommendationFolder] = {}
+        for title, item in entries:
+            station_id = item["id"]
+            if item.get("attributes", {}).get("name"):
+                radio = parse_station(self.provider, item)
+            elif (fetched_radio := fetched.get(station_id)) is not None:
+                radio = fetched_radio
+            else:
+                continue
+            if radio.name and radio.name != station_id:
+                self._station_id_to_name[station_id] = radio.name
+                self._station_name_to_id[radio.name] = station_id
+            if title not in folders:
+                folders[title] = RecommendationFolder(
+                    item_id=_slugify_title(title),
+                    provider=self.provider.instance_id,
+                    name=title,
+                )
+            folders[title].items.append(radio)
         return list(folders.values())
 
     async def resolve_station_id(self, stale_id: str) -> str | None:
@@ -162,18 +165,71 @@ class AppleMusicRecommendationManager:
         """
         station_name = self._station_id_to_name.get(stale_id)
         if not station_name:
-            # Map may be empty after a process restart; populate from the cache first.
-            await self.get_personal_recommendations()
+            # Maps may be empty after a process restart; populate from the cached payload first.
+            self._populate_station_maps(await self.provider.get_recommendation_payload())
             station_name = self._station_id_to_name.get(stale_id)
             if not station_name:
                 return None
-        async with self.mass.cache.handle_refresh(True):
-            await self.get_personal_recommendations()
+        # Apple rotates station ids: refresh through the mixin cache so the fresh payload
+        # (which rebuilds the maps) is also what rows/items serve afterwards.
+        await self.provider.refresh_recommendation_payload()
         return self._station_name_to_id.get(station_name)
 
-    async def browse_stations(self) -> list[ItemMapping | Playlist]:
+    async def browse_stations(self) -> list[ItemMapping | Radio]:
         """Return recommended radio stations from personal recommendations."""
         return cast(
-            "list[ItemMapping | Playlist]",
-            [item for folder in await self.get_personal_recommendations() for item in folder.items],
+            "list[ItemMapping | Radio]",
+            [
+                item
+                for folder in await self.provider.get_recommendation_payload()
+                for item in folder.items
+            ],
         )
+
+    async def _get_stations(self, station_ids: list[str]) -> dict[str, Radio]:
+        """
+        Return the named stations among the given ids, keyed by station id.
+
+        :param station_ids: The station ids to look up.
+        """
+        stations: dict[str, Radio] = {}
+        for i in range(0, len(station_ids), _STATION_BATCH_SIZE):
+            batch = station_ids[i : i + _STATION_BATCH_SIZE]
+            try:
+                response = await self.api.get_data(
+                    f"catalog/{self.provider.storefront}/stations", ids=",".join(batch)
+                )
+            except MediaNotFoundError:
+                response = {}
+            answered: set[str] = set()
+            for station_obj in response.get("data", []):
+                if (station_id := station_obj.get("id")) not in batch:
+                    continue
+                answered.add(station_id)
+                if not station_obj.get("attributes", {}).get("isLive", False):
+                    stations[station_id] = parse_station(self.provider, station_obj)
+            # a station Apple answers for under another id is looked up on its own, cached
+            for station_id in batch:
+                if station_id not in answered:
+                    stations[station_id] = await self.get_station(station_id)
+        return {
+            station_id: radio
+            for station_id, radio in stations.items()
+            if radio.name and radio.name != station_id
+        }
+
+    def _populate_station_maps(self, folders: list[RecommendationFolder]) -> None:
+        """
+        Populate the station name maps from payload folders, if they are empty.
+
+        After a process restart the payload may be served from the persistent cache
+        without running get_personal_recommendations, leaving the maps empty; the
+        folder items (stations parsed as radios) carry the id/name pairs.
+        """
+        if self._station_id_to_name:
+            return
+        for folder in folders:
+            for item in folder.items:
+                if item.name and item.name != item.item_id:
+                    self._station_id_to_name[item.item_id] = item.name
+                    self._station_name_to_id[item.name] = item.item_id

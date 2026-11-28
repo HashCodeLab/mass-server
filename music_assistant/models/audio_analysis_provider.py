@@ -4,23 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import sqlite3
 import time
 from abc import abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar
 
+from music_assistant_models.enums import MediaType
+
+from music_assistant.helpers.util import join_task
+from music_assistant.models.audio_analysis import AudioAnalysisError
+
 from .provider import Provider
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from datetime import datetime
     from typing import Any, Literal
 
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.enums import ProviderFeature
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.provider import ProviderManifest
-    from music_assistant_models.streamdetails import StreamDetails
+    from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.audio_analysis import AudioAnalysisData
@@ -74,6 +81,11 @@ class AnalysisSessionData:
     streamdetails: StreamDetails
     audio_format: AudioFormat
 
+    @property
+    def stored(self) -> bool:
+        """Return whether this session's result and failures are stored: a live source's never are."""
+        return self.streamdetails.media_type != MediaType.AUDIO_SOURCE
+
 
 class AudioAnalysisProvider(Provider):
     """
@@ -90,9 +102,16 @@ class AudioAnalysisProvider(Provider):
     # the stored version to decide whether to re-analyze a track.
     analysis_version: int = 1
 
+    # The media types this provider is offered.
+    media_types: frozenset[MediaType] = frozenset({MediaType.TRACK})
+
     # Maximum track duration (seconds) this provider will analyze; longer tracks are skipped by
     # start_analysis. None means no limit. Providers that accumulate whole-track state set it.
     max_analysis_duration: float | None = None
+
+    # Whether this provider holds heavy ML models that can be unloaded while idle and reloaded
+    # on demand. Providers that load such models set this True (see _load_models/_free_models).
+    has_unloadable_models: bool = False
 
     def __init__(
         self,
@@ -104,6 +123,11 @@ class AudioAnalysisProvider(Provider):
         """Initialize AudioAnalysisProvider."""
         super().__init__(mass, manifest, config, supported_features)
         self._sessions: dict[str, AnalysisSessionData] = {}
+        # Serializes (re)loading of heavy models so concurrent session starts load them once.
+        self._models_lock = asyncio.Lock()
+        self._models_loaded = False
+        # Tracked so unload() can cancel them before freeing the models they infer against.
+        self._finalize_tasks: set[asyncio.Task[None]] = set()
 
     async def start_analysis(
         self,
@@ -120,6 +144,10 @@ class AudioAnalysisProvider(Provider):
         :param streamdetails: The stream details for the item being analyzed.
         :param audio_format: PCM format of the audio stream.
         """
+        if self.unloading:
+            # The controller snapshots providers up front and awaits between them, so a
+            # session can still arrive for a provider that is already on its way out.
+            return False
         if (
             self.max_analysis_duration is not None
             and streamdetails.duration
@@ -140,11 +168,33 @@ class AudioAnalysisProvider(Provider):
         )
         if stored_version is not None and stored_version >= self.analysis_version:
             return False
+        if self.has_unloadable_models and not await self.ensure_models_loaded():
+            return False
         self._sessions[session_id] = AnalysisSessionData(
             streamdetails=streamdetails,
             audio_format=audio_format,
         )
-        if not await self._start_analysis(session_id, streamdetails, audio_format):
+        session = self._sessions[session_id]
+        try:
+            accepted = await self._start_analysis(session_id, streamdetails, audio_format)
+        except AudioAnalysisError as err:
+            await self._record_failure(session, err.reason, err.retry_at)
+            self._sessions.pop(session_id, None)
+            return False
+        except asyncio.CancelledError:
+            # Cancellation is not an analysis failure: let it propagate without recording.
+            raise
+        except Exception as err:
+            # _start_analysis is provider-implemented (ffmpeg/torch/numpy decode); its
+            # failure surface is open-ended, so the catch stays broad. Any unexpected
+            # error is logged with a traceback and recorded as a failure.
+            self.logger.error(
+                "_start_analysis raised for session %s: %s", session_id, err, exc_info=err
+            )
+            await self._record_failure(session, str(err), None)
+            self._sessions.pop(session_id, None)
+            return False
+        if not accepted:
             self._sessions.pop(session_id, None)
             return False
         return True
@@ -167,34 +217,61 @@ class AudioAnalysisProvider(Provider):
 
     async def finalize(self, session_id: str) -> None:
         """Finalize analysis, persist the result, fire post_analysis, then clean up."""
-        analysis: AudioAnalysisData | None = None
+        if self.unloading:
+            # Too late to be cancelled by unload(); the models are about to be freed.
+            self._sessions.pop(session_id, None)
+            return
+        task = asyncio.current_task()
+        if task is not None:
+            self._finalize_tasks.add(task)
         try:
-            analysis = await self._finalize(session_id)
-        except Exception as err:
-            self.logger.error("_finalize raised for session %s: %s", session_id, err, exc_info=err)
-        session = self._sessions.get(session_id)
-        if analysis is not None and session is not None:
+            analysis: AudioAnalysisData | None = None
+            session = self._sessions.get(session_id)
             try:
-                await self.mass.streams.audio_analysis.set_audio_analysis(
-                    item_id=session.streamdetails.item_id,
-                    provider_instance_id_or_domain=session.streamdetails.provider,
-                    aa_provider_domain=self.domain,
-                    analysis=analysis,
-                    analysis_version=self.analysis_version,
-                    media_type=session.streamdetails.media_type,
-                )
+                analysis = await self._finalize(session_id)
+            except AudioAnalysisError as err:
+                if session is not None:
+                    await self._record_failure(session, err.reason, err.retry_at)
+            except asyncio.CancelledError:
+                # Cancellation is not an analysis failure: let it propagate without recording.
+                raise
             except Exception as err:
-                self.logger.warning(
-                    "set_audio_analysis raised for %s: %s", self.domain, err, exc_info=err
+                # _finalize is provider-implemented (torch/ffmpeg inference); its failure
+                # surface is open-ended, so the catch stays broad — logged and recorded.
+                self.logger.error(
+                    "_finalize raised for session %s: %s", session_id, err, exc_info=err
                 )
-            else:
+                if session is not None:
+                    await self._record_failure(session, str(err), None)
+            if analysis is not None and session is not None and session.stored:
                 try:
-                    await self.post_analysis(session.streamdetails, analysis)
-                except Exception as err:
-                    self.logger.warning(
-                        "post_analysis raised for %s: %s", self.domain, err, exc_info=err
+                    await self.mass.streams.audio_analysis.set_audio_analysis(
+                        item_id=session.streamdetails.item_id,
+                        provider_instance_id_or_domain=session.streamdetails.provider,
+                        aa_provider_domain=self.domain,
+                        analysis=analysis,
+                        analysis_version=self.analysis_version,
+                        media_type=session.streamdetails.media_type,
                     )
-        self._sessions.pop(session_id, None)
+                except Exception as err:
+                    # Persisting (DB write + provider lookup) must never break session
+                    # cleanup below, so the catch stays broad — logged and skipped.
+                    self.logger.warning(
+                        "set_audio_analysis raised for %s: %s", self.domain, err, exc_info=err
+                    )
+                else:
+                    try:
+                        await self.post_analysis(session.streamdetails, analysis)
+                    except Exception as err:
+                        # post_analysis is a provider-implemented hook with an open-ended
+                        # failure surface; a failing side effect must not break cleanup.
+                        self.logger.warning(
+                            "post_analysis raised for %s: %s", self.domain, err, exc_info=err
+                        )
+            self._sessions.pop(session_id, None)
+        finally:
+            if task is not None:
+                self._finalize_tasks.discard(task)
 
     async def post_analysis(
         self,
@@ -213,15 +290,105 @@ class AudioAnalysisProvider(Provider):
         """
         return
 
+    def report_stream_metadata(self, session_id: str, stream_metadata: StreamMetadata) -> bool:
+        """
+        Report what plays right now in the stream of an analysis session, such as a recognised song.
+
+        Reported metadata is shown for a live source while the source's plugin reports none
+        itself, and for a radio station that sends none itself once the listener reaches the
+        audio it was recognised in. It is shown until replaced or the session ends, and never
+        stored.
+
+        Returns whether the report is accepted. On False (the stream has metadata of its own,
+        the session is gone, or this provider no longer takes part) stop recognising for this
+        session.
+
+        A recogniser declares MediaType.RADIO (and AUDIO_SOURCE if wanted), returns quickly
+        from process_pcm_chunk by copying the audio into a small ring buffer, runs the
+        recognition in a task of its own throttled to one sample every 30 to 60 seconds, and
+        returns None from _finalize so nothing is stored.
+
+        :param session_id: The analysis session ID.
+        :param stream_metadata: What plays right now.
+        """
+        if session_id not in self._sessions:
+            return False
+        return self.mass.streams.audio_analysis.show_stream_metadata(
+            self, session_id, stream_metadata
+        )
+
     async def cancel(self, session_id: str) -> None:
         """Cancel an in-progress analysis session."""
         self._sessions.pop(session_id, None)
 
+    async def abort(self, session_id: str, reason: str, retry_at: datetime | None = None) -> None:
+        """
+        Abort an in-progress analysis session and record it as a failure.
+
+        The track is skipped on future scans until the user clears the failure, or
+        until ``retry_at`` passes when one is given.
+
+        :param session_id: The analysis session ID.
+        :param reason: Human-readable reason shown in the failures overview.
+        :param retry_at: Timezone-aware datetime when a retry is allowed; None (default)
+            means do not retry.
+        """
+        session = self._sessions.get(session_id)
+        # cancel() carries the subclass resource cleanup (decoder handles, sample buffers)
+        await self.cancel(session_id)
+        if session is not None:
+            await self._record_failure(session, reason, retry_at)
+
     async def unload(self, is_removed: bool = False) -> None:
-        """Handle unload, cancelling any active analysis sessions."""
+        """Handle unload, cancelling in-flight analysis work and freeing models."""
+        # an instance loaded later under the same id must not inherit the running sessions
+        self.mass.streams.audio_analysis.release_provider(self.instance_id)
         for session_id in list(self._sessions):
             await self.cancel(session_id)
+        # Cancelled, not awaited: inference runs for minutes and records no failure, so the
+        # track is simply analyzed again on its next play.
+        current_task = asyncio.current_task()
+        # Reaching unload() from inside a finalize must not cancel that finalize itself.
+        finalize_tasks = [task for task in self._finalize_tasks if task is not current_task]
+        for task in finalize_tasks:
+            task.cancel()
+        await asyncio.gather(*finalize_tasks, return_exceptions=True)
+        async with self._models_lock:
+            self._free_models()
+            self._models_loaded = False
         await super().unload(is_removed)
+
+    async def ensure_models_loaded(self) -> bool:
+        """
+        Load this provider's heavy models if they are not resident, returning success.
+
+        Safe to call from concurrent sessions: the models are loaded once. Returns False
+        when loading fails, or when the provider is unloading, so the caller can decline
+        the session.
+        """
+        async with self._models_lock:
+            # Checked under the lock unload() frees within: the lock alone only serializes
+            # the two, so a loader that wins it afterwards would strand the models.
+            if self.unloading:
+                return False
+            if self._models_loaded:
+                return True
+            try:
+                await self._load_models()
+            except Exception as err:
+                self.logger.error("Failed to load analysis models: %s", err, exc_info=err)
+                return False
+            self._models_loaded = True
+            return True
+
+    async def unload_idle_models(self) -> None:
+        """Free heavy models to reclaim memory while idle; the next analysis reloads them."""
+        async with self._models_lock:
+            if not self._models_loaded:
+                return
+            self._free_models()
+            self._models_loaded = False
+            self.logger.debug("Unloaded idle analysis models")
 
     @abstractmethod
     async def _start_analysis(
@@ -250,6 +417,14 @@ class AudioAnalysisProvider(Provider):
 
         :param session_id: The analysis session ID.
         """
+
+    async def _load_models(self) -> None:
+        """Load heavy models into memory. Override when has_unloadable_models is True."""
+        return
+
+    def _free_models(self) -> None:
+        """Drop references to heavy models so memory can be reclaimed. Override as needed."""
+        return
 
     async def _run_offloaded(self, func: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
         """
@@ -280,10 +455,7 @@ class AudioAnalysisProvider(Provider):
         solo_lock = solo if isinstance(solo, asyncio.Lock) else None
         take_solo = False
         if solo_lock is not None:
-            try:
-                take_solo = bool(controller.playback_active())
-            except Exception:
-                take_solo = False
+            take_solo = bool(controller.playback_active())
 
         solo_held = False
 
@@ -325,12 +497,60 @@ class AudioAnalysisProvider(Provider):
                 )
             else:
                 future = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
-        except Exception:
-            # Scheduling failed (e.g. loop shutting down) — release the slot so it isn't leaked.
+        except RuntimeError:
+            # Scheduling the worker failed (e.g. the loop is shutting down) — release the
+            # permit we just took so it isn't leaked, which would shrink the cap over time.
             if solo_held and solo_lock is not None:
                 solo_lock.release()
             semaphore.release()
             raise
         future.add_done_callback(_release)
-        # shield: a cancelled awaiter leaves the thread and its slot held until the work finishes.
-        return await asyncio.shield(future)
+        # join: a cancelled awaiter leaves the thread and its slot held until the work finishes.
+        return await join_task(future)
+
+    async def _run_offloaded_timed(
+        self, func: Callable[..., _T], /, *args: Any, **kwargs: Any
+    ) -> tuple[_T, float]:
+        """
+        Run a blocking analysis function offloaded, returning its result and execution seconds.
+
+        Same slot semantics as ``_run_offloaded``; the returned seconds cover only the
+        callable's own execution, never the time spent queued for a slot.
+
+        :param func: The blocking callable to run off the event loop.
+        :param args: Positional arguments passed to func.
+        :param kwargs: Keyword arguments passed to func.
+        """
+
+        def _timed() -> tuple[_T, float]:
+            start = time.perf_counter()
+            return func(*args, **kwargs), time.perf_counter() - start
+
+        return await self._run_offloaded(_timed)
+
+    async def _record_failure(
+        self,
+        session: AnalysisSessionData,
+        reason: str,
+        retry_at: datetime | None,
+    ) -> None:
+        """Record a failure for this session's track."""
+        if not session.stored:
+            return
+        # Swallow DB write errors so a failed recorder write never breaks the session
+        # lifecycle (record_analysis_failure only performs a sqlite insert).
+        try:
+            sd = session.streamdetails
+            await self.mass.streams.audio_analysis.record_analysis_failure(
+                item_id=sd.item_id,
+                provider_instance_id_or_domain=sd.provider,
+                aa_provider_domain=self.domain,
+                reason=reason,
+                retry_at=retry_at,
+                analysis_version=self.analysis_version,
+                media_type=sd.media_type,
+            )
+        except sqlite3.Error as err:
+            self.logger.warning(
+                "record_analysis_failure raised for %s: %s", self.domain, err, exc_info=err
+            )

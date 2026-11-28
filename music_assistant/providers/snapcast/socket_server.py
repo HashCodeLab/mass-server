@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from music_assistant_models.enums import EventType
+from music_assistant_models.media_items.metadata import IMAGE_PROXY_ID_RESOLVER
+
+from music_assistant.helpers.api import run_api_command
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -139,8 +142,8 @@ class SnapcastSocketServer:
                     await self._handle_message(message)
                 except json.JSONDecodeError as err:
                     self._logger.warning("Invalid JSON from control script: %s", err)
-                except Exception as err:
-                    self._logger.exception("Error handling control script message: %s", err)
+                except Exception:
+                    self._logger.exception("Error handling control script message")
         except asyncio.CancelledError:
             pass
         except ConnectionResetError:
@@ -170,7 +173,7 @@ class SnapcastSocketServer:
             result = await self._execute_command(command, args)
             await self._send_result(msg_id, result)
         except Exception as err:
-            self._logger.exception("Error executing command %s: %s", command, err)
+            self._logger.exception("Error executing command %s", command)
             await self._send_error(msg_id, str(err))
 
     async def _execute_command(self, command: str, args: dict[str, Any]) -> Any:
@@ -186,7 +189,7 @@ class SnapcastSocketServer:
             raise ValueError(f"Unknown command: {command}")
 
         # Execute the handler
-        result = handler.target(**args)
+        result = run_api_command(self.mass, handler, args)
         if inspect.iscoroutine(result):
             result = await result
         return result
@@ -203,11 +206,7 @@ class SnapcastSocketServer:
 
         response: dict[str, Any] = {"message_id": msg_id}
         if result is not None:
-            # Convert result to dict if it has to_dict method
-            if hasattr(result, "to_dict"):
-                response["result"] = result.to_dict()
-            else:
-                response["result"] = result
+            response["result"] = self._serialize(result)
 
         await self._send_message(response)
 
@@ -226,6 +225,24 @@ class SnapcastSocketServer:
             "error": error,
         }
         await self._send_message(response)
+
+    def _serialize(self, obj: Any) -> Any:
+        """
+        Serialize a result or event payload for the control script.
+
+        Sets the imageproxy resolver on the current context so nested
+        MediaItemImage serialization fills the `proxy_id` field, letting the
+        control script build canonical ``/imageproxy/<proxy_id>`` URLs.
+
+        :param obj: The value to serialize (a model with `to_dict`, or plain data).
+        """
+        if not hasattr(obj, "to_dict"):
+            return obj
+        token = IMAGE_PROXY_ID_RESOLVER.set(self.mass.metadata.compute_image_id)
+        try:
+            return obj.to_dict()
+        finally:
+            IMAGE_PROXY_ID_RESOLVER.reset(token)
 
     async def _send_message(self, message: dict[str, Any]) -> None:
         """
@@ -258,7 +275,7 @@ class SnapcastSocketServer:
             event_msg = {
                 "event": "queue_updated",
                 "object_id": event.object_id,
-                "data": event.data.to_dict() if hasattr(event.data, "to_dict") else event.data,
+                "data": self._serialize(event.data),
             }
             # Schedule the send in the event loop
             task = asyncio.create_task(self._send_message(event_msg))

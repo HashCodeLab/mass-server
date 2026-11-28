@@ -6,20 +6,26 @@ Used for retrieval of synchronized lyrics.
 
 from __future__ import annotations
 
-import json
+from json import JSONDecodeError
 from typing import TYPE_CHECKING, Any, cast
 
-from aiohttp import ClientResponseError
+from aiohttp import ClientError
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, ProviderFeature
+from music_assistant_models.errors import RateLimited, ResourceTemporarilyUnavailable
 from music_assistant_models.media_items import MediaItemMetadata, Track
 
+from music_assistant.constants import MASS_USER_AGENT
 from music_assistant.controllers.cache import use_cache
-from music_assistant.helpers.throttle_retry import ThrottlerManager, throttle_with_retries
+from music_assistant.helpers.throttle_retry import (
+    ThrottlerManager,
+    parse_retry_after,
+    throttle_with_retries,
+)
 from music_assistant.models.metadata_provider import MetadataProvider
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigValueType, ProviderConfig
+    from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
@@ -32,7 +38,6 @@ SUPPORTED_FEATURES = {
 
 CONF_API_URL = "api_url"
 DEFAULT_API_URL = "https://lrclib.net/api"
-USER_AGENT = "MusicAssistant (https://github.com/music-assistant/server)"
 
 
 async def setup(
@@ -42,26 +47,19 @@ async def setup(
     return LrclibProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
-async def get_config_entries(
-    mass: MusicAssistant,
-    instance_id: str | None = None,
-    action: str | None = None,
-    values: dict[str, ConfigValueType] | None = None,
-) -> tuple[ConfigEntry, ...]:
-    """Return Config entries to setup this provider."""
-    # ruff: noqa: ARG001
-    return (
-        ConfigEntry(
-            key=CONF_API_URL,
-            type=ConfigEntryType.STRING,
-            default_value=DEFAULT_API_URL,
-            required=False,
-        ),
-    )
-
-
 class LrclibProvider(MetadataProvider):
     """LRCLIB provider for handling synchronized lyrics."""
+
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """Return Config entries to setup this provider."""
+        return (
+            ConfigEntry(
+                key=CONF_API_URL,
+                type=ConfigEntryType.STRING,
+                default_value=DEFAULT_API_URL,
+                required=False,
+            ),
+        )
 
     async def handle_async_init(self) -> None:
         """Handle async initialization of the provider."""
@@ -69,19 +67,22 @@ class LrclibProvider(MetadataProvider):
         self.api_url = self.config.get_value(CONF_API_URL)
 
         # Only use strict throttling if using the default API
+        # Background scans get a single attempt: metadata enrichment retries the track later.
         if self.api_url == DEFAULT_API_URL:
-            self.throttler = ThrottlerManager(rate_limit=1, period=30)
+            self.throttler = ThrottlerManager(
+                rate_limit=1, period=30, low_priority_retry_attempts=1
+            )
             self.logger.debug("Using default API with standard throttling (1 request per 30s)")
         else:
             # Less strict throttling for custom API endpoint
-            self.throttler = ThrottlerManager(rate_limit=1, period=1)
+            self.throttler = ThrottlerManager(rate_limit=1, period=1, low_priority_retry_attempts=1)
             self.logger.debug("Using custom API endpoint: %s (throttling disabled)", self.api_url)
 
     async def get_track_metadata(self, track: Track) -> MediaItemMetadata | None:
         """Retrieve synchronized lyrics for a track."""
-        if track.metadata and (track.metadata.lyrics or track.metadata.lrc_lyrics):
+        if track.metadata and track.metadata.lrc_lyrics:
             self.logger.debug(
-                "Lyrics already exist for %s, skipping LRCLIB lookup for this track.",
+                "Synchronized lyrics already exist for %s, skipping LRCLIB lookup for this track.",
                 track.name,
             )
             return None
@@ -138,7 +139,7 @@ class LrclibProvider(MetadataProvider):
 
             if plain_lyrics:
                 metadata = MediaItemMetadata()
-                metadata.lrc_lyrics = plain_lyrics
+                metadata.lyrics = plain_lyrics
 
                 self.logger.debug("Found plain lyrics for %s by %s", track.name, artist_name)
                 return metadata
@@ -154,21 +155,26 @@ class LrclibProvider(MetadataProvider):
 
     @use_cache(3600 * 24 * 14)  # Cache for 14 days
     @throttle_with_retries
-    async def _get_data(self, **params: Any) -> dict[str, Any] | None:
+    async def _get_data(self, /, **params: Any) -> dict[str, Any] | None:
         """Get data from LRCLib API with throttling and retries."""
-        headers = {"User-Agent": USER_AGENT}
-
+        headers = {"User-Agent": MASS_USER_AGENT}
         try:
             async with self.mass.http_session.get(
                 f"{self.api_url}/get", params=params, headers=headers
             ) as response:
-                response.raise_for_status()
-                if response.status == 204:  # No content
+                # 204/404 mean there are genuinely no lyrics for this track
+                if response.status in (204, 404):
                     return None
+                if response.status == 429:
+                    raise RateLimited(
+                        "LRCLIB rate limit",
+                        backoff_time=parse_retry_after(response.headers.get("Retry-After")),
+                    )
+                response.raise_for_status()
                 return cast("dict[str, Any]", await response.json())
-        except ClientResponseError as err:
-            self.logger.debug("Error fetching data from LRCLib API (%s): %s", self.api_url, err)
-            return None
-        except json.JSONDecodeError as err:
-            self.logger.debug("Error parsing response from LRCLib API: %s", err)
-            return None
+        except (ClientError, TimeoutError, JSONDecodeError) as err:
+            # any other failure (5xx, network, malformed json) is transient — surface it as
+            # ResourceTemporarilyUnavailable so callers degrade instead of caching "no lyrics"
+            # str() of a bare TimeoutError is empty
+            msg = f"LRCLIB request failed: {str(err) or type(err).__name__}"
+            raise ResourceTemporarilyUnavailable(msg) from err

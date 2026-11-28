@@ -50,23 +50,34 @@ from music_assistant_models.enums import ContentType, MediaType, ProviderFeature
 from music_assistant_models.media_items import (
     Album,
     Artist,
+    Audiobook,
     AudioFormat,
     BrowseFolder,
     ItemMapping,
+    MediaItemTranscriptCue,
     MediaItemType,
     Playlist,
+    Podcast,
+    PodcastEpisode,
     ProviderMapping,
     Radio,
     RecommendationFolder,
     SearchResults,
     Track,
+    UniqueList,
 )
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ConfigEntry, ConfigValueType, ProviderConfig
+    from music_assistant_models.config_entries import (
+        ConfigActionResult,
+        ConfigEntry,
+        ProviderConfig,
+    )
+    from music_assistant_models.enums import PlaybackState
+    from music_assistant_models.playback_progress_report import MediaItemPlaybackProgressReport
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
@@ -93,6 +104,9 @@ SUPPORTED_FEATURES = {
     # that your music provider supports or an empty set if none.
     # for example 'ProviderFeature.BROWSE' if you can browse the provider's items.
     # see the ProviderFeature enum for all available features
+    # the 'provides' of manifest.json lists the media types a user looks for the provider
+    # under, for discovery only, before the provider is loaded; these features decide what
+    # it does. leave out what depends on the config or account.
 }
 
 
@@ -104,40 +118,6 @@ async def setup(
     # you are free to do any preflight checks here and but you must return
     #  an instance of the provider.
     return MyDemoMusicprovider(mass, manifest, config, SUPPORTED_FEATURES)
-
-
-async def get_config_entries(
-    mass: MusicAssistant,
-    instance_id: str | None = None,
-    action: str | None = None,
-    values: dict[str, ConfigValueType] | None = None,
-) -> tuple[ConfigEntry, ...]:
-    """
-    Return Config entries to setup this provider.
-
-    instance_id: id of an existing provider instance (None if new instance setup).
-    action: [optional] action key called from config entries UI.
-    values: the (intermediate) raw values for config entries sent with the action.
-    """
-    # ruff: noqa: ARG001
-    # Config Entries are used to configure the Music Provider if needed.
-    # See the models of ConfigEntry and ConfigValueType for more information what is supported.
-    # The ConfigEntry is a dataclass that represents a single configuration entry.
-    # The ConfigValueType is an Enum that represents the type of value that
-    # can be stored in a ConfigEntry.
-    # If your provider does not need any configuration, you can return an empty tuple.
-
-    # We support flow-like configuration where you can have multiple steps of configuration
-    # using the 'action' parameter to distinguish between the different steps.
-    # The 'values' parameter contains the raw values of the config entries that were filled in
-    # by the user in the UI. This is a dictionary with the key being the config entry id
-    # and the value being the actual value filled in by the user.
-
-    # For authentication flows where the user needs to be redirected to a login page
-    # or some other external service, we have a simple helper that can help you with those steps
-    # and a callback url that you can use to redirect the user back to the Music Assistant UI.
-    # See for example the Deezer provider for an example of how to use this.
-    return ()
 
 
 class MyDemoMusicprovider(MusicProvider):
@@ -156,6 +136,42 @@ class MyDemoMusicprovider(MusicProvider):
     In most cases its not needed to override any of the builtin methods and you only
     implement the abc methods with your actual implementation.
     """
+
+    async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
+        """
+        Return the (options) config entries for this (existing) provider instance.
+
+        This is called only for an already set-up instance to render its options page,
+        so you can read the current values with ``self.get_config_value`` and inspect
+        capabilities with ``self.supported_features``. Return an empty tuple when the
+        provider has no options.
+
+        One-time setup input (credentials, tokens, an OAuth/QR login, picking a device,
+        ...) is NOT collected here - it is collected by the interactive setup flow in
+        ``setup_flow.py`` (see the ``run_setup`` function there). If your provider needs
+        no setup input at all, simply omit ``setup_flow.py``.
+
+        For one-shot buttons (e.g. "clear cache") add a ``ConfigEntryType.ACTION`` entry
+        here and handle its press in ``handle_config_action`` below.
+        """
+        return ()
+
+    async def handle_config_action(
+        self, action: str
+    ) -> tuple[ConfigEntry, ...] | ConfigActionResult | None:
+        """
+        Handle a one-shot ACTION button press from the options page.
+
+        Run the side effect for the pressed ``action`` (the ``action`` id of one of the
+        ``ConfigEntryType.ACTION`` entries returned by ``get_config_entries``) and return
+        None: the action is a one-off, with nothing to re-render. Raise (typically
+        ``ActionUnavailable``) to report that the action could not run. Return config
+        entries only when the options page must re-render with different entries.
+        Delegate unknown actions to ``super()`` (which raises ``ActionUnavailable``).
+
+        Remove this method entirely when your provider declares no ACTION entries.
+        """
+        return await super().handle_config_action(action)
 
     async def loaded_in_mass(self) -> None:
         """Call after the provider has been loaded."""
@@ -193,7 +209,20 @@ class MyDemoMusicprovider(MusicProvider):
         # For streaming providers return True here but for local file based providers return False.
         return True
 
-    async def search(  # type: ignore[empty-body]
+    @property
+    def supported_media_types(self) -> set[MediaType]:
+        """
+        Return the media types this provider can serve.
+
+        Defaults to the media types the provider declares library support for.
+        Override for providers that can serve (search/stream) media types they
+        cannot list as library items, so they are eligible for search-based
+        lookups such as cross-provider matching and versions.
+        """
+        # OPTIONAL - the default (derived from the LIBRARY_* features) is usually correct.
+        return super().supported_media_types
+
+    async def search(
         self,
         search_query: str,
         media_types: list[MediaType],
@@ -212,6 +241,7 @@ class MyDemoMusicprovider(MusicProvider):
         # See the model for SearchResults for more information on what to return, but
         # in general you should return a list of MediaItems for each media type.
         # For radio, a simple search of the available channel names is acceptable
+        return SearchResults()
 
     async def get_library_artists(self) -> AsyncGenerator[Artist]:
         """Retrieve library artists from the provider."""
@@ -322,6 +352,44 @@ class MyDemoMusicprovider(MusicProvider):
         # the 'sync_library' method.
         yield  # type: ignore[misc]
 
+    async def get_library_audiobooks(self) -> AsyncGenerator[Audiobook]:
+        """Retrieve library/subscribed audiobooks from the provider."""
+        # OPTIONAL
+        # Will only be called if you reported the LIBRARY_AUDIOBOOKS feature
+        # in the supported_features and you did not override the default sync method.
+        # It allows retrieving the library/favorite audiobooks from your provider.
+        # Warning: Async generator:
+        # You should yield Audiobook objects for each audiobook in the library.
+        # Authors and narrators go in the 'authors' and 'narrators' of the Audiobook as
+        # plain strings, unless you override supported_artist_types to include
+        # ArtistType.AUTHOR or ArtistType.NARRATOR: then they must be Artist objects of
+        # that type. The chapters go in 'metadata.chapters'.
+        # NOTE: This is only called on each full sync of the library (at the specified interval).
+        # You are free to implement caching in your provider, as long as you return all items
+        # on each call. The Music Assistant will take care of adding/removing items from the
+        # library based on the returned items in the (default) 'sync_library' method.
+        # If you need more fine grained control over the sync process, you can override
+        # the 'sync_library' method.
+        yield  # type: ignore[misc]
+
+    async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
+        """Retrieve library/subscribed podcasts from the provider."""
+        # OPTIONAL
+        # Will only be called if you reported the LIBRARY_PODCASTS feature
+        # in the supported_features and you did not override the default sync method.
+        # It allows retrieving the library/subscribed podcasts from your provider.
+        # Warning: Async generator:
+        # You should yield Podcast objects for each podcast in the library.
+        # Only the podcasts themselves are synced: their episodes are never stored in the
+        # library and are fetched through get_podcast_episodes when needed.
+        # NOTE: This is only called on each full sync of the library (at the specified interval).
+        # You are free to implement caching in your provider, as long as you return all items
+        # on each call. The Music Assistant will take care of adding/removing items from the
+        # library based on the returned items in the (default) 'sync_library' method.
+        # If you need more fine grained control over the sync process, you can override
+        # the 'sync_library' method.
+        yield  # type: ignore[misc]
+
     async def get_artist(self, prov_artist_id: str) -> Artist:  # type: ignore[empty-body]
         """Get full artist details by id."""
         # Get full details of a single Artist.
@@ -335,6 +403,8 @@ class MyDemoMusicprovider(MusicProvider):
         """Get a list of all albums for the given artist."""
         # Get a list of all albums for the given artist.
         # Mandatory only if you reported ARTIST_ALBUMS in the supported_features.
+        # NOTE: When the API pages through the discography, stop at ARTIST_ALBUMS_LIMIT
+        # releases (music_assistant.models.music_provider) to keep the request count bounded.
         # NOTE: Because this is often static data, it is advised to apply caching here
         # to avoid too many calls to the provider's API.
         # You can use the @use_cache decorator from music_assistant.controllers.cache
@@ -391,6 +461,94 @@ class MyDemoMusicprovider(MusicProvider):
         # to avoid too many calls to the provider's API.
         # You can use the @use_cache decorator from music_assistant.controllers.cache
         # to easily apply caching to this method.
+
+    async def get_audiobook(self, prov_audiobook_id: str) -> Audiobook:  # type: ignore[empty-body]
+        """Get full audiobook details by id."""
+        # Get full details of a single Audiobook, including its chapters (if any).
+        # Mandatory only if you reported LIBRARY_AUDIOBOOKS in the supported_features.
+        # NOTE: Always cache the result, so the provider's API is not called again for
+        # data Music Assistant already has. The @use_cache decorator from
+        # music_assistant.controllers.cache does this for you.
+        # Keep the listening progress of the user (fully_played, resume_position_ms) out of
+        # a cached result.
+
+    async def get_author_audiobooks(self, prov_artist_id: str) -> list[Audiobook]:  # type: ignore[empty-body]
+        """Get a list of all audiobooks for the given author."""
+        # Get a list of all audiobooks for the given author.
+        # This only applies if your provider has authors as Artist objects, see
+        # get_library_audiobooks. It is only called if you reported the
+        # AUTHOR_AUDIOBOOKS feature in the supported_features. Without it Music Assistant
+        # lists the audiobooks of the author that are in its library.
+        # NOTE: When the API pages through the audiobooks of the author, stop at
+        # ARTIST_ALBUMS_LIMIT audiobooks (music_assistant.models.music_provider) to keep the
+        # request count bounded.
+        # NOTE: Always cache the result, so the provider's API is not called again for
+        # data Music Assistant already has. The @use_cache decorator from
+        # music_assistant.controllers.cache does this for you.
+
+    async def get_narrator_audiobooks(self, prov_artist_id: str) -> list[Audiobook]:  # type: ignore[empty-body]
+        """Get a list of all audiobooks for the given narrator."""
+        # Get a list of all audiobooks for the given narrator.
+        # This only applies if your provider has narrators as Artist objects, see
+        # get_library_audiobooks. It is only called if you reported the
+        # NARRATOR_AUDIOBOOKS feature in the supported_features. Without it Music Assistant
+        # lists the audiobooks of the narrator that are in its library.
+        # NOTE: When the API pages through the audiobooks of the narrator, stop at
+        # ARTIST_ALBUMS_LIMIT audiobooks (music_assistant.models.music_provider) to keep the
+        # request count bounded.
+        # NOTE: Always cache the result, so the provider's API is not called again for
+        # data Music Assistant already has. The @use_cache decorator from
+        # music_assistant.controllers.cache does this for you.
+
+    async def get_podcast(self, prov_podcast_id: str) -> Podcast:  # type: ignore[empty-body]
+        """Get full podcast details by id."""
+        # Get full details of a single Podcast.
+        # Mandatory only if you reported LIBRARY_PODCASTS in the supported_features.
+        # NOTE: Always cache the result, so the provider's API is not called again for
+        # data Music Assistant already has. The @use_cache decorator from
+        # music_assistant.controllers.cache does this for you.
+
+    async def get_podcast_episodes(self, prov_podcast_id: str) -> AsyncGenerator[PodcastEpisode]:
+        """Get all PodcastEpisodes for given podcast id."""
+        # Get all episodes of a given podcast.
+        # Mandatory only if you reported LIBRARY_PODCASTS in the supported_features.
+        # Warning: Async generator:
+        # You should yield PodcastEpisode objects for each episode of the podcast.
+        # IMPORTANT: Set the 'position' of each episode so that the oldest episode has the
+        # lowest number and the newest the highest. The episode listing is sorted on it, so
+        # do not number the episodes by the order your API happens to return them in.
+        # rank_episodes_by_date in music_assistant.helpers.podcast_parsers works the positions
+        # out from the publication dates. Leave the position at 0 where it is unknown.
+        # See also DEVELOPMENT.md.
+        # NOTE: Episodes are not stored in the library, so they are fetched from the provider
+        # whenever Music Assistant needs them. Always cache the listing, so the provider's
+        # API is not called again for data Music Assistant already has.
+        # Keep the listening progress of the user (fully_played, resume_position_ms) out of
+        # a cached result.
+        yield  # type: ignore[misc]
+
+    async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:  # type: ignore[empty-body]
+        """Get (full) podcast episode details by id."""
+        # Get full details of a single PodcastEpisode.
+        # Mandatory only if you reported LIBRARY_PODCASTS in the supported_features.
+        # NOTE: Always cache the result, so the provider's API is not called again for
+        # data Music Assistant already has. The @use_cache decorator from
+        # music_assistant.controllers.cache does this for you.
+
+    async def get_podcast_episode_transcript(
+        self, prov_episode_id: str
+    ) -> tuple[str | None, list[MediaItemTranscriptCue] | None]:
+        """
+        Get a podcast episode's transcript as (readable text, timed cues).
+
+        Returns (None, None) when the provider has no transcript for the episode.
+        """
+        # OPTIONAL
+        # Only implement this if your provider has transcripts for its episodes,
+        # otherwise leave it out completely.
+        # Return the transcript as plain readable text, and as a list of timed cues as well
+        # if the source has timings. Either one may be None.
+        return None, None
 
     async def get_album_tracks(  # type: ignore[empty-body]
         self,
@@ -487,11 +645,11 @@ class MyDemoMusicprovider(MusicProvider):
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get streamdetails for a track/radio."""
-        # Get stream details for a track or radio.
+        # Get stream details for a track, radio, podcast episode or audiobook.
         # Implementing this method is MANDATORY to allow playback.
-        # The StreamDetails contain info how Music Assistant can play the track.
-        # item_id will always be a track or radio id. Later, when/if MA supports
-        # podcasts or audiobooks, this may as well be an episode or chapter id.
+        # The StreamDetails contain info how Music Assistant can play the item.
+        # item_id is the id of the item to play and media_type tells which kind it is,
+        # for example an episode id for MediaType.PODCAST_EPISODE.
         # You should return a StreamDetails object here with the info as accurate as possible
         # to allow Music Assistant to process the audio using ffmpeg.
         # IMPORTANT: Streaming providers (ie. is_streaming_provider = True) are NOT allowed
@@ -506,7 +664,7 @@ class MyDemoMusicprovider(MusicProvider):
                 # set content type to unknown to let ffmpeg guess the codec/container
                 content_type=ContentType.UNKNOWN,
             ),
-            media_type=MediaType.TRACK,
+            media_type=media_type,
             # streamtype defines how the stream is provided
             # for most providers this will be HTTP but you can also use CUSTOM
             # to provide a custom stream generator in get_audio_stream.
@@ -532,6 +690,19 @@ class MyDemoMusicprovider(MusicProvider):
         # stream generator for the audio stream. This is only called when the
         # stream_type is set to CUSTOM in the get_stream_details method.
         yield  # type: ignore[misc]
+
+    async def on_stream_started(
+        self,
+        streamdetails: StreamDetails,
+    ) -> None:
+        """
+        Handle callback when the first audio of given streamdetails reaches a player.
+
+        Called once per playback, so unlike get_stream_details never for a preload.
+        A playback that triggers this callback is followed by at least one on_streamed.
+        """
+        # This is an OPTIONAL callback that is called when an item starts playing.
+        # You can use this e.g. to report the start of playback to the music service.
 
     async def on_streamed(
         self,
@@ -580,6 +751,27 @@ class MyDemoMusicprovider(MusicProvider):
         # This is an OPTIONAL callback that is called when an item has been streamed.
         # You can use this e.g. for playback reporting or statistics.
 
+    async def on_playback_progress(
+        self,
+        report: MediaItemPlaybackProgressReport,
+        prov_item_id: str,
+        state: PlaybackState,
+    ) -> None:
+        """
+        Handle callback when the playback of an item this provider streamed progresses.
+
+        Called only on the provider instance that streamed the item, and only once a player
+        received audio of it: when it starts, pauses, resumes or stops, when the next item
+        starts and every 30s while it plays.
+
+        :param report: The playback progress report; ``player_id`` names the playing player.
+        :param prov_item_id: The provider-specific id of the streamed item.
+        :param state: PLAYING or PAUSED while the item is current, IDLE once it stopped,
+            ended or was skipped.
+        """
+        # This is an OPTIONAL callback for reporting playback back to the music service,
+        # e.g. the device and position the service shows as playing now.
+
     async def resolve_image(self, path: str) -> str | bytes:
         """
         Resolve an image from an image path.
@@ -614,16 +806,59 @@ class MyDemoMusicprovider(MusicProvider):
 
         return []
 
-    async def recommendations(self) -> list[RecommendationFolder]:
+    async def get_recommendations(self) -> list[RecommendationFolder]:
         """
-        Get this provider's recommendations.
+        Get this provider's available recommendation rows, without items.
 
-        Returns an actual (and often personalised) list of recommendations
-        from this provider for the user/account.
+        Must be fast: return static or cached row descriptors only, without
+        live backend calls. The items for a row are fetched separately
+        through get_recommendation_items.
         """
-        # Get this provider's recommendations.
-        # This is only called if you reported the RECOMMENDATIONS feature in the supported_features.
+        # This is only called if you reported the RECOMMENDATIONS feature
+        # in the supported_features.
+        # Return one RecommendationFolder per recommendation row, filling in only
+        # the descriptor fields and leaving 'items' at its (empty) default, e.g.:
+        #     RecommendationFolder(
+        #         item_id="new_releases",
+        #         provider=self.instance_id,
+        #         name="New Releases",
+        #         translation_key="new_releases",
+        #         icon="mdi-album",
+        #     )
+        # Keep each row's item_id STABLE across calls and releases: the frontend
+        # stores user preferences (such as which rows are enabled) keyed on it.
+        # This method must be fast: do NOT perform any backend/network calls here.
+        # Local checks are fine, e.g. omitting rows that require a logged-in account.
+        # If your provider can only fetch its recommendations as one bulk payload,
+        # use the RecommendationPayloadMixin (music_assistant.models.recommendation_payload):
+        # implement _fetch_recommendation_payload() and serve this method from
+        # _recommendation_rows_from_payload(). List the mixin before the provider base
+        # class (class MyProvider(RecommendationPayloadMixin, MusicProvider)) so its
+        # unload() override can cancel in-flight payload tasks.
         return []
+
+    async def get_recommendation_items(
+        self, item_id: str
+    ) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
+        """
+        Get the items for a single recommendation row.
+
+        :param item_id: The item_id of the row, as returned by get_recommendations.
+        """
+        # This is only called if you reported the RECOMMENDATIONS feature
+        # in the supported_features.
+        # Live backend fetches belong here: match on the given item_id and
+        # fetch/build the items for just that row, e.g.:
+        #     if item_id == "new_releases":
+        #         return UniqueList(await self._fetch_new_releases())
+        # An unknown item_id must return an empty UniqueList (do not raise).
+        # NOTE: It is advised to apply caching here (if possible) to avoid too
+        # many calls to the provider's API. You can use the @use_cache decorator
+        # from music_assistant.controllers.cache: it keys on the item_id argument,
+        # giving each row its own cache entry.
+        # If you use the RecommendationPayloadMixin (see get_recommendations),
+        # serve this method from _recommendation_items_from_payload(item_id) instead.
+        return UniqueList()
 
     async def sync_library(self, media_type: MediaType) -> None:
         """Run library sync for this provider."""

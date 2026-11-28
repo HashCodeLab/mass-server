@@ -1,10 +1,12 @@
 """
 Autoplay helper for the Player Queues controller.
 
-Autoplay keeps a queue playing once it runs out by appending a fresh batch of tracks.
-This helper resolves the configured Autoplay mode for a queue and produces the next
-batch of tracks for the library- and playlist-based modes. The similar-tracks (radio)
-modes reuse the controller's existing dynamic-radio machinery.
+Autoplay is the single "keep going" switch of a queue; what it appends depends on the media
+type of the item that is ending. Music continues with a fresh batch of tracks, a podcast
+episode or audiobook with its own successor, and a live source is left alone. This helper
+resolves the configured Autoplay mode for a queue and produces the next batch of tracks for
+the library- and playlist-based modes. The similar-tracks (radio) modes reuse the controller's
+existing dynamic-radio machinery.
 """
 
 from __future__ import annotations
@@ -14,16 +16,18 @@ from contextlib import suppress
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import MediaType, SortField
 from music_assistant_models.errors import MusicAssistantError
-from music_assistant_models.media_items import Playlist, Track
+from music_assistant_models.media_items import Artist, Playlist, Track
 
+from music_assistant.constants import CONF_PLAYER_QUEUES, CONF_VALUE_GLOBAL
 from music_assistant.controllers.player_queues.constants import (
     CONF_AUTOPLAY_MODE,
     CONF_AUTOPLAY_PLAYLIST,
 )
 
 if TYPE_CHECKING:
+    from music_assistant_models.config_entries import ConfigValueType
     from music_assistant_models.player_queue import PlayerQueue
 
     from music_assistant.controllers.player_queues.controller import PlayerQueuesController
@@ -34,6 +38,16 @@ AUTOPLAY_BATCH_SIZE = 25
 GENRE_SEED_ITEM_COUNT = 3
 # media types that carry a useful genre signal for the library mix
 GENRE_SEED_MEDIA_TYPES = (MediaType.TRACK, MediaType.ALBUM, MediaType.ARTIST)
+# media types that end on their own but have a natural successor of their own: Autoplay
+# continues these with the next episode/book instead of appending music
+AUTOPLAY_SERIES_MEDIA_TYPES = (MediaType.AUDIOBOOK, MediaType.PODCAST_EPISODE)
+# media types Autoplay does not apply to: a live source has no natural end (stopping it means
+# the source stopped, not that the queue ran out) and a sound effect is a one-off
+AUTOPLAY_EXCLUDED_MEDIA_TYPES = (
+    MediaType.RADIO,
+    MediaType.AUDIO_SOURCE,
+    MediaType.SOUND_EFFECT,
+)
 
 
 class AutoplayMode(StrEnum):
@@ -43,12 +57,13 @@ class AutoplayMode(StrEnum):
     SIMILAR = "similar"
     LIBRARY = "library"
     PLAYLIST = "playlist"
+    SIMILAR_ARTISTS = "similar_artists"
 
 
 AUTOPLAY_MODE_DEFAULT_VALUE = AutoplayMode.AUTO.value
 
 
-class AutoplayHelper:
+class Autoplay:
     """Resolve the Autoplay mode and produce the next batch of tracks for a queue."""
 
     def __init__(self, queues: PlayerQueuesController) -> None:
@@ -65,9 +80,11 @@ class AutoplayHelper:
         """
         Return the configured Autoplay mode for the given queue.
 
+        Follows the global (queue controller) mode when the per-queue value is "global".
+
         :param queue_id: The queue to read the configured Autoplay mode for.
         """
-        raw = self.mass.config.get_raw_player_queue_config_value(
+        raw = self.mass.config.get_effective_player_queue_config_value(
             queue_id, CONF_AUTOPLAY_MODE, AUTOPLAY_MODE_DEFAULT_VALUE
         )
         try:
@@ -92,7 +109,8 @@ class AutoplayHelper:
                 candidates += await self.mass.music.tracks.library_items(
                     genre=genre_ids,
                     limit=AUTOPLAY_BATCH_SIZE * 3,
-                    order_by="random_play_count",
+                    sort_field=SortField.RANDOM_PLAY_COUNT,
+                    summary=False,
                 )
         # top up with a whole-library random mix when the genre selection yields too few usable
         # tracks (gauge on the deduped result so unavailable/excluded matches don't mask a shortfall)
@@ -101,7 +119,8 @@ class AutoplayHelper:
             with suppress(MusicAssistantError):
                 candidates += await self.mass.music.tracks.library_items(
                     limit=AUTOPLAY_BATCH_SIZE * 3,
-                    order_by="random_play_count",
+                    sort_field=SortField.RANDOM_PLAY_COUNT,
+                    summary=False,
                 )
             result = self._dedupe(candidates, exclude)
         return result
@@ -113,9 +132,7 @@ class AutoplayHelper:
         :param queue: The queue being refilled.
         :param exclude: Tracks already present in the queue, to avoid immediate repeats.
         """
-        uri = self.mass.config.get_raw_player_queue_config_value(
-            queue.queue_id, CONF_AUTOPLAY_PLAYLIST
-        )
+        uri = self._autoplay_playlist_uri(queue.queue_id)
         if not uri:
             self.logger.warning(
                 "Autoplay playlist mode is selected for %s but no playlist is configured",
@@ -137,12 +154,61 @@ class AutoplayHelper:
         random.shuffle(tracks)
         return self._dedupe(tracks, exclude)
 
+    async def get_similar_artists(self, queue: PlayerQueue) -> list[Artist]:
+        """
+        Return the similar artists of the last track's artist that have no track in the queue yet.
+
+        :param queue: The queue being refilled.
+        """
+        tracks = [
+            item.media_item
+            for item in self.queues.queue_data(queue.queue_id).items
+            if isinstance(item.media_item, Track)
+        ]
+        if not tracks or not tracks[-1].artists:
+            return []
+        artist = tracks[-1].artists[0]
+        if artist.provider != "library" and (
+            library_artist := await self.mass.music.artists.get_library_item_by_prov_id(
+                artist.item_id, artist.provider
+            )
+        ):
+            artist = library_artist
+        queued = {item.name.casefold() for track in tracks for item in track.artists}
+        similar = await self.mass.music.artists.similar_artists(
+            artist.item_id, artist.provider, limit=0
+        )
+        return [item for item in similar if item.name.casefold() not in queued]
+
+    def _autoplay_playlist_uri(self, queue_id: str) -> ConfigValueType:
+        """
+        Return the configured Autoplay playlist, taken from the level the mode resolves from.
+
+        A queue that follows the global Autoplay mode also follows the global playlist, so a
+        leftover per-queue playlist can't override the global one.
+
+        :param queue_id: The queue to read the Autoplay playlist for.
+        """
+        raw_mode = self.mass.config.get_raw_player_queue_config_value(
+            queue_id, CONF_AUTOPLAY_MODE, CONF_VALUE_GLOBAL
+        )
+        if raw_mode in (CONF_VALUE_GLOBAL, None):
+            return self.mass.config.get_raw_core_config_value(
+                CONF_PLAYER_QUEUES, CONF_AUTOPLAY_PLAYLIST
+            )
+        return self.mass.config.get_raw_player_queue_config_value(queue_id, CONF_AUTOPLAY_PLAYLIST)
+
     async def _collect_genre_ids(self, queue: PlayerQueue) -> list[int]:
-        """Collect library genre ids from the queue's most recently enqueued items."""
+        """
+        Collect library genre ids from the queue's most recently enqueued items.
+
+        The genres the playback user disliked are left out.
+        """
         genre_ids: set[int] = set()
+        queue_data = self.queues.queue_data(queue.queue_id)
         seeds = [
             item
-            for item in reversed(queue.enqueued_media_items)
+            for item in reversed(queue_data.enqueued_media_items)
             if item.media_type in GENRE_SEED_MEDIA_TYPES
         ][:GENRE_SEED_ITEM_COUNT]
         for seed in seeds:
@@ -157,6 +223,8 @@ class AutoplayHelper:
                 ):
                     with suppress(ValueError, TypeError):
                         genre_ids.add(int(genre.item_id))
+        if genre_ids and queue_data.userid:
+            genre_ids -= await self.mass.music.favorites.disliked_genre_ids(queue_data.userid)
         return list(genre_ids)
 
     async def _resolve_library_id(

@@ -23,9 +23,16 @@ CACHE_CATEGORY_TOP_GENRES = 2
 # Expiration time for cached resolved items (in seconds)
 CACHE_EXPIRATION_SECONDS = 60 * 60 * 24 * 90  # 90 days
 
+# Expiration for remembering an item no provider had, so it is not searched for on every refresh
+MISS_CACHE_EXPIRATION_SECONDS = 60 * 60 * 24  # 1 day
+
 # Expiration for the derived top genres; genre identity is stable and the genre rows only
 # rotate daily, so a daily recompute is plenty and keeps the per-artist tag fan-out cheap.
 TOP_GENRES_CACHE_EXPIRATION_SECONDS = 60 * 60 * 24  # 1 day
+
+# How long Last.fm is left alone after a rate limit that names no wait of its own: Last.fm
+# averages its rate limit over five minutes
+RATE_LIMIT_COOLDOWN_SECONDS = 60 * 5
 
 # Concurrency limits
 # Maximum number of concurrent provider searches to prevent overwhelming APIs
@@ -41,6 +48,10 @@ RESOLUTION_BUFFER_SMALL = 15
 # Genre chart pool (single fetch); sized so the hourly rotation surfaces more of the genre per day
 RESOLUTION_BUFFER_LARGE = 60
 
+# Size of the single artist top tracks fetch: a deeper ranking finds more of the library's tracks
+# at no extra request
+ARTIST_TOP_TRACKS_FETCH_LIMIT = 100
+
 # Number of top items to always include when sampling (before random selection)
 TOP_ITEMS_TO_TAKE = 3
 
@@ -48,8 +59,9 @@ TOP_ITEMS_TO_TAKE = 3
 # A small window so a genuine match ranked behind a fuzzier one is still caught.
 LIBRARY_MATCH_SCAN_LIMIT = 5
 
-# Number of similar items to fetch before filtering to target count
-SIMILAR_ITEMS_BUFFER = 12
+# Number of similar artists to resolve before filtering to target count. Over-fetched above the
+# target to absorb resolution misses and artists excluded because already in the library.
+SIMILAR_ITEMS_BUFFER = 18
 
 # Number of similar tracks to resolve before filtering to target count. Larger than the
 # artist buffer to absorb this row's extra attrition: artist+title verification and the
@@ -59,14 +71,27 @@ SIMILAR_TRACKS_BUFFER = 15
 # Number of similar items to fetch for each seed artist/track
 SIMILAR_ITEMS_PER_SEED = 5
 
+# Size of a similar tracks or artists list asked of Last.fm: a deeper list finds more of the
+# library's items at no extra request, and fills in for entries no music provider has.
+SIMILAR_ITEMS_FETCH_LIMIT = 50
+
+# Most entries of one similar tracks or artists list looked up on the music providers without a
+# match: a few misses are filled in from further down the list, a run of them stops the lookups.
+SIMILAR_ITEMS_MISS_LIMIT = 10
+
 # Number of top artists to use as seeds for personalized recommendations
 TOP_ARTISTS_LIMIT = 5
 
-# Number of recently played tracks to scan when ranking top artists by appearances
-RECENT_TRACKS_SCAN_LIMIT = 200
+# Number of recent tracks used as similar-track seeds; kept high so a single album playthrough
+# doesn't fill the whole seed set, and so enough seeds are recognised by Last.fm
+TOP_TRACKS_LIMIT = 20
 
-# Number of top tracks fetched as seeds; over-fetched so enough are recognised by Last.fm
-TOP_TRACKS_LIMIT = 10
+# Recent-listening window (days) for personalized seeds. Seeds are drawn from plays in this
+# window so they track current listening; the playlog is pruned at 90 days.
+RECENT_PLAYS_WINDOW_DAYS = 30
+
+# Maximum number of recent play events to scan when ranking seeds.
+RECENT_PLAYS_SCAN_LIMIT = 200
 
 # Number of derived genres; the genre rows cycle through them daily
 TOP_GENRES_LIMIT = 3
