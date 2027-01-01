@@ -22,6 +22,7 @@ def provider_mock() -> Mock:
     provider = Mock()
     provider.domain = "tidal"
     provider.instance_id = "tidal_instance"
+    provider.dolby_atmos_enabled = False
 
     provider.auth.user_id = "12345"
     provider.auth.country_code = "US"
@@ -39,6 +40,7 @@ def provider_mock() -> Mock:
     # Churn-healing collaborators: the cache-only redirect defaults to identity
     # (id is not known-stale) and the reactive resolver to unresolvable.
     provider.redirect_cached_id = AsyncMock(side_effect=lambda item_id: item_id)
+    provider.get_collection_original_id = AsyncMock(return_value=None)
     provider.resolve_live_track_id = AsyncMock(return_value=None)
 
     def get_item_mapping(media_type: MediaType, key: str, name: str) -> ItemMapping:

@@ -355,6 +355,43 @@ async def test_get_playlist_metadata_skips_builtin_system_playlists(
     assert (result is not None) is is_editable
 
 
+@pytest.mark.parametrize("served", [True, False])
+@pytest.mark.asyncio
+async def test_get_playlist_metadata_drops_unservable_builtin_artwork(
+    tmp_path: Any, served: bool
+) -> None:
+    """A builtin image the server refuses to serve is taken off the playlist."""
+    provider = _make_provider(tmp_path)
+    await provider.handle_async_init()
+    builtin = MagicMock()
+    builtin.domain = "builtin"
+    if served:
+        builtin.resolve_image = AsyncMock(return_value=b"image_data")
+    else:
+        builtin.resolve_image = AsyncMock(side_effect=FileNotFoundError("Invalid image reference"))
+    provider.mass.get_provider = MagicMock(return_value=builtin)  # type: ignore[method-assign]
+
+    # artwork an older version wrote to a directory of its own, kept as a builtin image
+    playlist = _make_playlist("smart_playlist")
+    legacy = MediaItemImage(
+        type=ImageType.THUMB,
+        path="/data/playlist_art/1_1234567890.jpg",
+        provider="builtin",
+        remotely_accessible=False,
+    )
+    playlist.metadata.images = UniqueList([legacy])
+
+    with (
+        patch.object(provider._ai, "cover", AsyncMock(return_value=None)),
+        patch.object(provider, "_generate_and_write", AsyncMock(return_value=None)),
+        patch.object(provider, "_analyze_playlist_genres", AsyncMock(return_value=None)),
+    ):
+        await provider.get_playlist_metadata(playlist)
+
+    # a servable builtin image stays, as it is real artwork
+    assert (legacy in (playlist.metadata.images or [])) is served
+
+
 @pytest.mark.asyncio
 async def test_get_playlist_metadata_cleans_up_old_files(
     tmp_path: Any,
@@ -563,6 +600,26 @@ async def test_cleanup_old_playlist_images_removes_own_files(
 
     assert not own_file.exists()
     assert not playlist.metadata.images
+
+
+async def test_seed_images_schedule_no_metadata_updates(tmp_path: Any) -> None:
+    """The artists and albums a smart playlist starts from are read without updating them."""
+    provider = _make_provider(tmp_path)
+    artist_image, album_image = MagicMock(), MagicMock()
+    artists_get = AsyncMock(return_value=MagicMock(image=artist_image))
+    albums_get = AsyncMock(return_value=MagicMock(image=album_image))
+    provider.mass.music.artists.get = artists_get  # type: ignore[method-assign]
+    provider.mass.music.albums.get = albums_get  # type: ignore[method-assign]
+
+    await provider._collect_images_from_smart_playlist_rules(
+        {
+            "seed_artist_uris": ["library://artist/1"],
+            "seed_album_uris": ["library://album/2"],
+        }
+    )
+
+    artists_get.assert_awaited_once_with("1", "library", allow_update_metadata=False)
+    albums_get.assert_awaited_once_with("2", "library", allow_update_metadata=False)
 
 
 @pytest.mark.asyncio

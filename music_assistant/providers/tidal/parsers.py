@@ -26,6 +26,7 @@ from music_assistant_models.media_items import (
 
 from music_assistant.helpers.util import infer_album_type, parse_title_and_version
 
+from .atmos import atmos_audio_format, atmos_version, is_atmos_edition
 from .constants import (
     BROWSE_URL,
     FAVORITE_TRACKS_PLAYLIST_ID,
@@ -86,6 +87,10 @@ def parse_album(provider: TidalProvider, album_obj: dict[str, Any]) -> Album:
         album_obj_data.get("version") or None,
     )
     album_id = str(album_obj_data.get("id", ""))
+    media_metadata = album_obj_data.get("mediaMetadata") or {}
+    is_atmos = provider.dolby_atmos_enabled and is_atmos_edition(media_metadata.get("tags"))
+    if is_atmos:
+        version = atmos_version(name, version)
 
     album = Album(
         item_id=album_id,
@@ -97,7 +102,9 @@ def parse_album(provider: TidalProvider, album_obj: dict[str, Any]) -> Album:
                 item_id=album_id,
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=AudioFormat(
+                audio_format=atmos_audio_format()
+                if is_atmos
+                else AudioFormat(
                     content_type=ContentType.FLAC,
                 ),
                 url=f"https://tidal.com/album/{album_id}",
@@ -175,7 +182,6 @@ def parse_album(provider: TidalProvider, album_obj: dict[str, Any]) -> Album:
 def parse_track(
     provider: TidalProvider,
     track_obj: dict[str, Any],
-    lyrics: dict[str, str] | None = None,
 ) -> Track:
     """Parse tidal track object to generic layout."""
     track_obj_data = track_obj.get("item", track_obj)
@@ -187,6 +193,9 @@ def parse_track(
     media_metadata = track_obj_data.get("mediaMetadata") or {}
     tags = media_metadata.get("tags", [])
     hi_res_lossless = any(tag in tags for tag in ["HIRES_LOSSLESS", "HI_RES_LOSSLESS"])
+    is_atmos = provider.dolby_atmos_enabled and is_atmos_edition(tags)
+    if is_atmos:
+        version = atmos_version(name, version)
     track = Track(
         item_id=track_id,
         provider=provider.instance_id,
@@ -198,7 +207,9 @@ def parse_track(
                 item_id=str(track_id),
                 provider_domain=provider.domain,
                 provider_instance=provider.instance_id,
-                audio_format=AudioFormat(
+                audio_format=atmos_audio_format()
+                if is_atmos
+                else AudioFormat(
                     content_type=ContentType.FLAC,
                     bit_depth=24 if hi_res_lossless else 16,
                 ),
@@ -227,10 +238,6 @@ def parse_track(
     track.metadata.popularity = track_obj_data.get("popularity", 0)
     if "copyright" in track_obj_data:
         track.metadata.copyright = track_obj_data["copyright"]
-    if lyrics and "lyrics" in lyrics:
-        track.metadata.lyrics = lyrics["lyrics"]
-    if lyrics and "subtitles" in lyrics:
-        track.metadata.lrc_lyrics = lyrics["subtitles"]
     if (album_obj := track_obj_data.get("album")) and album_obj.get("id"):
         # Here we use an ItemMapping as Tidal returns
         # minimal data when getting an Album from a Track

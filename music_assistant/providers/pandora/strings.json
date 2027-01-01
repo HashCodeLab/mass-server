@@ -1,12 +1,10 @@
 {
   "config_entries": {
     "username": {
-      "label": "[%key:common::config_entries::username::label%]",
-      "description": "Your Pandora username or email address"
+      "label": "[%key:common::config_entries::username::label%]"
     },
     "password": {
-      "label": "[%key:common::config_entries::password::label%]",
-      "description": "Your Pandora password"
+      "label": "[%key:common::config_entries::password::label%]"
     },
     "quality": {
       "label": "Audio quality",
@@ -18,6 +16,9 @@
       "option_descriptions": {
         "standard": "Always available, on any account.",
         "high": "Requires an active Pandora subscription; otherwise playback falls back to Standard."
+      },
+      "disabled_reasons": {
+        "high": "Your Pandora account does not include high quality audio."
       }
     },
     "socks_url": {

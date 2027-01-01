@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import UTC, datetime
 from typing import Any
 from unittest import mock
@@ -10,9 +11,10 @@ from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlparse
 
 import plexapi.exceptions
+import plexapi.utils
 import pytest
 from music_assistant_models.enums import ContentType, MediaType, ProviderFeature, StreamType
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import Artist, ItemMapping, ProviderMapping
 
 from music_assistant.providers.plex import PlexProvider
@@ -717,6 +719,8 @@ class TestSupportedFeaturesProperty:
         assert ProviderFeature.LIBRARY_ALBUMS in result
         assert ProviderFeature.LIBRARY_TRACKS in result
         assert ProviderFeature.LIBRARY_PLAYLISTS in result
+        assert ProviderFeature.PLAYLIST_TRACKS_EDIT in result
+        assert ProviderFeature.PLAYLIST_TRACKS_MOVE in result
         assert ProviderFeature.LIBRARY_AUDIOBOOKS not in result
         assert ProviderFeature.LIBRARY_PODCASTS not in result
 
@@ -731,6 +735,8 @@ class TestSupportedFeaturesProperty:
         assert ProviderFeature.LIBRARY_ALBUMS not in result
         assert ProviderFeature.LIBRARY_TRACKS not in result
         assert ProviderFeature.LIBRARY_PLAYLISTS not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_EDIT not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_MOVE not in result
         assert ProviderFeature.LIBRARY_PODCASTS not in result
 
     def test_podcasts_returns_only_podcast_features(self) -> None:
@@ -744,6 +750,8 @@ class TestSupportedFeaturesProperty:
         assert ProviderFeature.LIBRARY_ALBUMS not in result
         assert ProviderFeature.LIBRARY_TRACKS not in result
         assert ProviderFeature.LIBRARY_PLAYLISTS not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_EDIT not in result
+        assert ProviderFeature.PLAYLIST_TRACKS_MOVE not in result
         assert ProviderFeature.LIBRARY_AUDIOBOOKS not in result
 
 
@@ -752,8 +760,8 @@ class TestSupportedFeaturesProperty:
 # ---------------------------------------------------------------------------
 
 
-class TestCalcResumePosition:
-    """Tests for _calc_resume_position_ms."""
+class TestAlbumProgress:
+    """Tests for _get_album_progress."""
 
     @pytest.mark.asyncio
     async def test_no_progress_returns_zero(self, audiobook_provider: Any) -> None:
@@ -762,10 +770,43 @@ class TestCalcResumePosition:
             {"duration": 10000, "view_offset": 0},
             {"duration": 20000, "view_offset": 0},
         )
-        result = await audiobook_provider._calc_resume_position_ms(
-            _make_album(tracks), fully_played=False
+        result = await audiobook_provider._get_album_progress(
+            _make_album(tracks), MediaType.AUDIOBOOK
         )
-        assert result == 0
+        assert result == (False, 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("offset", "expected"), [(0, 30000), (5000, 5000)])
+    async def test_resume_after_played_chapters(
+        self, audiobook_provider: Any, offset: int, expected: int
+    ) -> None:
+        """Use the last played chapter's end only when no track has a saved offset."""
+        tracks = _make_tracks(
+            {"duration": 10000, "view_offset": offset},
+            {"duration": 20000},
+            {"duration": 15000},
+        )
+        tracks[0].viewCount = tracks[1].viewCount = 1
+        album = _make_album(tracks, view_count=2, album_duration=45000)
+
+        assert await audiobook_provider._get_album_progress(album, MediaType.AUDIOBOOK) == (
+            False,
+            expected,
+        )
+
+    @pytest.mark.asyncio
+    async def test_skipped_chapter_does_not_keep_a_book_unfinished(
+        self, audiobook_provider: Any
+    ) -> None:
+        """A book is finished once its last chapter has played."""
+        tracks = _make_tracks({"duration": 10000}, {"duration": 20000}, {"duration": 15000})
+        tracks[0].viewCount = tracks[2].viewCount = 1
+        album = _make_album(tracks, view_count=2, album_duration=45000)
+
+        assert await audiobook_provider._get_album_progress(album, MediaType.AUDIOBOOK) == (
+            True,
+            45000,
+        )
 
     @pytest.mark.asyncio
     async def test_last_offset_determines_position(self, audiobook_provider: Any) -> None:
@@ -774,10 +815,10 @@ class TestCalcResumePosition:
             {"duration": 10000, "view_offset": 5000},
             {"duration": 20000, "view_offset": 12000},
         )
-        result = await audiobook_provider._calc_resume_position_ms(
-            _make_album(tracks), fully_played=False
+        result = await audiobook_provider._get_album_progress(
+            _make_album(tracks), MediaType.AUDIOBOOK
         )
-        assert result == 10000 + 12000
+        assert result == (False, 10000 + 12000)
 
     @pytest.mark.asyncio
     async def test_fully_played_with_no_offset_uses_album_duration(
@@ -788,10 +829,12 @@ class TestCalcResumePosition:
             {"duration": 10000, "view_offset": 0},
             {"duration": 20000, "view_offset": 0},
         )
-        result = await audiobook_provider._calc_resume_position_ms(
-            _make_album(tracks, album_duration=30000), fully_played=True
+        for track in tracks:
+            track.viewCount = 1
+        result = await audiobook_provider._get_album_progress(
+            _make_album(tracks, album_duration=30000), MediaType.AUDIOBOOK
         )
-        assert result == 30000
+        assert result == (True, 30000)
 
     @pytest.mark.asyncio
     async def test_mixed_offsets_with_gap(self, audiobook_provider: Any) -> None:
@@ -801,10 +844,10 @@ class TestCalcResumePosition:
             {"duration": 20000, "view_offset": 0},
             {"duration": 15000, "view_offset": 5000},
         )
-        result = await audiobook_provider._calc_resume_position_ms(
-            _make_album(tracks), fully_played=False
+        result = await audiobook_provider._get_album_progress(
+            _make_album(tracks), MediaType.AUDIOBOOK
         )
-        assert result == 30000 + 5000
+        assert result == (False, 30000 + 5000)
 
 
 class TestFindTrackForPosition:
@@ -937,6 +980,80 @@ class TestOnPlayed:
             for call_info in call_log
         )
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fully_played", "position", "expected_call", "expected_args"),
+        [
+            (True, 20, "markPlayed", ()),
+            (False, 0, "markUnplayed", ()),
+            (False, 12, "updateTimeline", (12000,)),
+        ],
+    )
+    async def test_an_episode_leaves_the_rest_of_the_podcast_alone(
+        self,
+        podcast_provider: Any,
+        fully_played: bool,
+        position: int,
+        expected_call: str,
+        expected_args: tuple[int, ...],
+    ) -> None:
+        """Only the episode itself is updated, not its podcast or another episode."""
+        podcast = MagicMock()
+        podcast.key = "/library/metadata/100"
+        podcast.tracks.return_value = episodes = [
+            MagicMock(key=f"/library/metadata/{number}", parentKey=podcast.key, duration=10000)
+            for number in (1, 2, 3)
+        ]
+        items = {item.key: item for item in (podcast, *episodes)}
+        self._setup_call_log(podcast_provider, podcast)
+        podcast_provider._plex_library.fetchItem = lambda key, _cls: items[key]
+
+        await podcast_provider.on_played(
+            MediaType.PODCAST_EPISODE,
+            "podcast_episode:/library/metadata/3",
+            fully_played=fully_played,
+            position=position,
+            media_item=MagicMock(),
+        )
+
+        updates = {
+            (key, name): call.args
+            for key, item in items.items()
+            for name in ("markPlayed", "markUnplayed", "updateTimeline")
+            for call in getattr(item, name).call_args_list
+        }
+        assert updates == {("/library/metadata/3", expected_call): expected_args}
+
+    @pytest.mark.asyncio
+    async def test_starting_a_podcast_marks_nothing(self, podcast_provider: Any) -> None:
+        """A podcast counts as played when it starts, which says nothing about its episodes."""
+        podcast = MagicMock()
+        call_log = self._setup_call_log(podcast_provider, podcast)
+
+        await podcast_provider.on_played(
+            MediaType.PODCAST,
+            "podcast:/library/metadata/100",
+            fully_played=True,
+            position=0,
+            media_item=MagicMock(),
+        )
+
+        assert call_log == []
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_server_is_raised(self, podcast_provider: Any) -> None:
+        """A report that can not reach the server fails, so further ones are not tried."""
+        podcast_provider._run_async = AsyncMock(side_effect=ProviderUnavailableError("gone"))
+
+        with pytest.raises(ProviderUnavailableError):
+            await podcast_provider.on_played(
+                MediaType.PODCAST_EPISODE,
+                "podcast_episode:/library/metadata/3",
+                fully_played=True,
+                position=10,
+                media_item=MagicMock(),
+            )
+
 
 class TestGetResumePosition:
     """Tests for get_resume_position."""
@@ -948,8 +1065,9 @@ class TestGetResumePosition:
             {"duration": 10000, "view_offset": 0},
             {"duration": 20000, "view_offset": 15000},
         )
+        tracks[0].viewCount = 1
         viewed_at = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
-        album = _make_album(tracks, key="/library/metadata/100", last_viewed_at=viewed_at)
+        album = _make_album(tracks, view_count=1, last_viewed_at=viewed_at)
 
         audiobook_provider._plex_library.fetchItem = MagicMock(return_value=album)
 
@@ -960,6 +1078,25 @@ class TestGetResumePosition:
         assert fully_played is False
         assert position_ms == 10000 + 15000
         assert timestamp == viewed_at
+
+    @pytest.mark.asyncio
+    async def test_single_file_resume_timestamp(self, audiobook_provider: Any) -> None:
+        """PlexAPI local times represent the same instant as the original Unix timestamp."""
+        viewed_at = datetime(2026, 1, 1, tzinfo=UTC)
+        try:
+            with mock.patch.dict("os.environ", TZ="Europe/Berlin"):
+                time.tzset()
+                album = _make_album(
+                    _make_tracks({"duration": 30000, "view_offset": 12000}),
+                    last_viewed_at=plexapi.utils.toDatetime(str(int(viewed_at.timestamp()))),
+                )
+                audiobook_provider._plex_library.fetchItem = MagicMock(return_value=album)
+
+                assert await audiobook_provider.get_resume_position(
+                    "audiobook:/library/metadata/100", MediaType.AUDIOBOOK
+                ) == (False, 12000, viewed_at)
+        finally:
+            time.tzset()
 
     @pytest.mark.asyncio
     async def test_fully_played_audiobook(self, audiobook_provider: Any) -> None:
@@ -1191,3 +1328,35 @@ def test_accepts_stored_image_path_thumbnails(music_provider: Any, path: str) ->
 def test_accepts_stored_image_path_refuses_paths(music_provider: Any, path: str) -> None:
     """Anything but a library item thumbnail is refused."""
     assert not music_provider.accepts_stored_image_path(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/library/metadata/42/thumb/1700000001",
+        "/library/collections/9/composite/1700000002",
+        "/playlists/42/composite/1700000000",
+    ],
+)
+async def test_resolve_image_signs_plex_artwork(music_provider: Any, path: str) -> None:
+    """Artwork paths the provider stores are resolved with the Plex token."""
+    music_provider._plex_server.url.return_value = f"http://plex.local{path}?X-Plex-Token=t"
+
+    assert await music_provider.resolve_image(path) == f"http://plex.local{path}?X-Plex-Token=t"
+    music_provider._plex_server.url.assert_called_once_with(path, True)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "@evil.com/x.jpg",
+        "/library/sections/1/refresh",
+        "/library/metadata/42/thumb/1/../../../sections/1/refresh",
+        "/library/metadata/42",
+        "https://elsewhere.example/cover.jpg",
+    ],
+)
+async def test_resolve_image_refuses_other_paths(music_provider: Any, path: str) -> None:
+    """Any other path resolves to no image and is never signed."""
+    assert await music_provider.resolve_image(path) is None
+    music_provider._plex_server.url.assert_not_called()

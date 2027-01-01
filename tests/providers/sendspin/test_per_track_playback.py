@@ -16,13 +16,17 @@ from music_assistant_models.dsp import DSPConfig
 from music_assistant_models.errors import AudioError, MediaNotFoundError
 from music_assistant_models.media_items.audio_format import AudioFormat
 
+from music_assistant.constants import PlaybackMethod
 from music_assistant.models.player import PlayerMedia
+from music_assistant.providers.sendspin.bridge_role import BridgePlayerRole
+from music_assistant.providers.sendspin.multi_channel import SpeakerOutput
 from music_assistant.providers.sendspin.playback import (
     SendspinPlaybackSession,
     _HistoryChunk,
     _PipelineConfig,
 )
 from music_assistant.providers.sendspin.player import SendspinPlayer
+from tests.common import virtual_loop_clock
 from tests.providers.sendspin.test_dsp_channel_alignment import _FifoFFMpeg
 
 if TYPE_CHECKING:
@@ -145,16 +149,18 @@ def _player() -> MagicMock:
     player = MagicMock()
     type(player).current_media = property(lambda self: self._attr_current_media)
     player.player_id = "leader"
-    player.requires_flow_mode = False
+    player.playback_methods = {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
     player.mass.config.get_player_dsp_config.return_value = DSPConfig(enabled=False)
     player.mass.config.get_raw_player_config_value.return_value = "stereo"
     player.mass.streams.audio.fade_pending.return_value = False
+    player.mass.streams.audio.is_dsp_live.return_value = False
+    player.mass.streams.audio.pulled_level_offset.return_value = None
     player.mass.player_queues.queue_data_or_none.return_value = SimpleNamespace(
         session_id=None, queue=SimpleNamespace(flow_mode=False)
     )
     player.api.group.stop = AsyncMock()
     player.provider.is_silent_client.return_value = False
-    player.provider.speaker_output.side_effect = lambda client_id: (client_id, None, False)
+    player.provider.speaker_output.side_effect = SpeakerOutput
     return player
 
 
@@ -285,13 +291,13 @@ async def test_the_last_audio_is_sent_while_the_players_can_still_play_it_in_tim
     assert ended == [(audio_end_us - _LAST_AUDIO_LEAD_US, False)]
 
 
-async def test_a_player_that_requires_flow_mode_plays_no_next_item(
+async def test_a_player_without_the_player_queue_plays_no_next_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A session of such a player ends with its stream, also when a next item was handed over."""
     first = _media("item-1")
     player = _player()
-    player.requires_flow_mode = True
+    player.playback_methods = {PlaybackMethod.CONTINUOUS}
     player._attr_current_media = first
     player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-2"])
     player.mass.streams.get_stream.side_effect = lambda *_args, **_kwargs: _chunks(2)
@@ -575,10 +581,12 @@ async def test_an_item_that_fails_after_another_one_is_skipped(
 
 
 @pytest.mark.parametrize(
-    ("elapsed", "position"), [(42.7, 42), (216.4, 215)], ids=["mid-track", "past the duration"]
+    ("elapsed", "duration", "position"),
+    [(42.7, 215, 42), (216.4, 215, 215), (216.4, 215.6, 215)],
+    ids=["mid-track", "past the duration", "past a duration with a fraction"],
 )
 async def test_a_next_item_that_replaces_one_sent_ahead_restarts_at_the_position(
-    elapsed: float, position: int
+    elapsed: float, duration: float, position: int
 ) -> None:
     """The player restarts the queue where it plays when the item sent ahead is replaced."""
     player = MagicMock()
@@ -587,28 +595,53 @@ async def test_a_next_item_that_replaces_one_sent_ahead_restarts_at_the_position
     player.mass.player_queues.get.return_value = SimpleNamespace(
         queue_id="queue",
         corrected_elapsed_time=elapsed,
-        current_item=SimpleNamespace(duration=215),
+        current_item=SimpleNamespace(duration=duration),
     )
 
     await SendspinPlayer.enqueue_next_media(player, _media("item-3"))
 
     player.mass.player_queues.seek.assert_called_once_with("queue", position)
+    # a seek takes whole seconds
+    assert type(player.mass.player_queues.seek.call_args.args[1]) is int
 
 
 def test_beats_of_a_track_resumed_mid_way_start_before_its_audio() -> None:
     """A track resumed at a position has its file start that far before its first sample."""
     player = MagicMock()
-    player.requires_flow_mode = False
+    player.playback_methods = {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
     player.playback_session.item_start_us.return_value = _T0
     item = SimpleNamespace(queue_item_id="item-1", streamdetails=SimpleNamespace(seek_position=5.0))
 
     player._timeline_track_start_us = partial(SendspinPlayer._timeline_track_start_us, player)
 
     anchor_us = SendspinPlayer._timeline_track_anchor_us(
-        player, cast("Any", SimpleNamespace(flow_mode=False)), cast("Any", item), _T0
+        player,
+        cast("Any", SimpleNamespace(flow_mode=False, current_item=None, queue_id="queue")),
+        cast("Any", item),
+        _T0,
     )
 
     assert anchor_us == _T0 - 5_000_000
+
+
+def test_beats_of_a_repeating_track_start_where_the_play_that_runs_started() -> None:
+    """The repeat that loads from the start does not move the beats of the play from 30 s."""
+    player = MagicMock()
+    player.playback_methods = {PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.CONTINUOUS}
+    player.playback_session.item_start_us.return_value = _T0
+    player.mass.player_queues.current_play_start.return_value = 30.0
+    # the repeat that follows is loaded from the start of the track
+    item = SimpleNamespace(queue_item_id="item-1", streamdetails=SimpleNamespace(seek_position=0))
+    queue = SimpleNamespace(flow_mode=False, current_item=item, queue_id="queue")
+
+    player._timeline_track_start_us = partial(SendspinPlayer._timeline_track_start_us, player)
+
+    anchor_us = SendspinPlayer._timeline_track_anchor_us(
+        player, cast("Any", queue), cast("Any", item), _T0
+    )
+
+    assert anchor_us == _T0 - 30_000_000
+    player.mass.player_queues.current_play_start.assert_called_once_with("queue")
 
 
 async def test_the_next_leader_follows_the_items_of_the_session_it_takes_over() -> None:
@@ -653,6 +686,48 @@ def test_the_upcoming_item_is_the_one_after_the_item_playing_now() -> None:
     assert session.upcoming_item() == (second, third, _T0 + 5_000_000)
     push_stream.now = _T0 + 5_000_000
     assert session.upcoming_item() is None
+
+
+@pytest.mark.parametrize(
+    ("items", "asked", "now_offset_us", "start_offset_us"),
+    [
+        pytest.param(["item-1", "item-1"], "item-1", 1_000_000, 0, id="repeat one, playing"),
+        pytest.param(
+            ["item-1", "item-1"], "item-1", 3_000_000, 3_000_000, id="repeat one, the next pass"
+        ),
+        pytest.param(["item-1", "item-2"], "item-2", 1_000_000, 3_000_000, id="sent ahead"),
+        pytest.param(["item-1", "item-2"], "item-1", 4_000_000, 0, id="ended, still shown"),
+        pytest.param(["item-1", "item-2"], "item-1", -100_000, 0, id="before any audio plays"),
+        pytest.param(
+            ["item-1", "item-2", "item-1"], "item-1", 4_000_000, 5_000_000, id="skipped back to"
+        ),
+        pytest.param(
+            ["item-1", "item-2", "item-1"], "item-1", 6_000_000, 5_000_000, id="played again"
+        ),
+        pytest.param(["item-1"], "item-2", 0, None, id="not in the session"),
+    ],
+)
+def test_an_item_starts_at_the_pass_that_plays_or_else_at_the_next_one(
+    items: list[str], asked: str, now_offset_us: int, start_offset_us: int | None
+) -> None:
+    """
+    An item that plays more than once starts at its pass that plays, or the one that plays next.
+
+    :param items: The queue items of the session, which start 0 s, 3 s and 5 s into its audio.
+    :param asked: The queue item whose start is asked for.
+    :param now_offset_us: When it is asked, from where the session audio starts.
+    :param start_offset_us: Where the start is, from where the session audio starts.
+    """
+    session = SendspinPlaybackSession(_player())
+    cast("Any", session)._timeline_start_us = _T0
+    offsets_us = (0, 3_000_000, 5_000_000)[: len(items)]
+    session._item_starts = [
+        (offset_us, _media(item)) for offset_us, item in zip(offsets_us, items, strict=True)
+    ]
+
+    start_us = session.item_start_us(asked, _T0 + now_offset_us)
+
+    assert start_us == (None if start_offset_us is None else _T0 + start_offset_us)
 
 
 def test_a_repeated_item_follows_its_own_pass_sent_ahead() -> None:
@@ -793,20 +868,22 @@ async def test_an_edit_undone_during_a_cut_plays_the_item_it_restored(
     """The item sent ahead, handed over again while it is cut, follows after the cut."""
     player = _player()
     player.mass.streams.audio.fade_into_pending.return_value = False
-    session, push_stream, playback = await _send_ahead_and_stall(
-        monkeypatch, player, hold_commits_after=3
-    )
-    player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-3"])
-    assert await asyncio.wait_for(session.replace_next_media(_media("item-3")), timeout=1)
+    with virtual_loop_clock():
+        session, push_stream, playback = await _send_ahead_and_stall(
+            monkeypatch, player, hold_commits_after=3
+        )
+        player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-3"])
+        assert await asyncio.wait_for(session.replace_next_media(_media("item-3")), timeout=1)
 
-    player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-2"])
-    assert session.set_next_media(_media("item-2"))
-    push_stream.commits_released.set()
-    async with asyncio.timeout(1):
-        while player.mass.streams.get_stream.call_count < 3:
-            await _real_sleep(0)
-    playback.cancel()
-    await asyncio.gather(playback, return_exceptions=True)
+        player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-2"])
+        assert session.set_next_media(_media("item-2"))
+        push_stream.commits_released.set()
+        async with asyncio.timeout(1):
+            while player.mass.streams.get_stream.call_count < 3:
+                # the clock moves only once the loop is idle, so this bound still ends a hang
+                await _real_sleep(0.01)
+        playback.cancel()
+        await asyncio.gather(playback, return_exceptions=True)
 
     played = [call.args[0].queue_item_id for call in player.mass.streams.get_stream.call_args_list]
     assert played == ["item-1", "item-2", "item-2"]
@@ -886,6 +963,56 @@ async def test_a_replacement_the_clients_cannot_cut_in_is_left_to_a_restart(
     assert played == ["item-1", "item-2"]
 
 
+def _bridged_client(replace_lead_ms: int) -> SimpleNamespace:
+    """
+    Build the Sendspin client of a bridged player that takes a clear from a time on.
+
+    :param replace_lead_ms: How far ahead of now such a clear has to be for its player.
+    """
+    role = BridgePlayerRole(client=MagicMock())
+    role.setup_audio_requirements()
+    role.take_timed_clears(MagicMock(), lambda: replace_lead_ms)
+    return SimpleNamespace(active_roles=[role])
+
+
+async def test_a_replacement_closer_than_a_bridged_player_can_follow_is_left_to_a_restart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A bridged player plays on what it was handed when the cut comes closer than its lead.
+
+    The item sent ahead starts 0.1 to 0.2 s from now, which the speaker of the bridge
+    was sent already, so no cut is made.
+    """
+    player = _player()
+    player.mass.streams.audio.fade_into_pending.return_value = False
+    session, push_stream, playback = await _send_ahead_and_stall(monkeypatch, player)
+    player.api.group.clients = [_bridged_client(replace_lead_ms=2550)]
+
+    assert await session.replace_next_media(_media("item-3")) is False
+    await asyncio.wait_for(playback, timeout=1)
+
+    assert push_stream.cleared_from == []
+    played = [call.args[0].queue_item_id for call in player.mass.streams.get_stream.call_args_list]
+    assert played == ["item-1", "item-2"]
+
+
+async def test_a_replacement_a_bridged_player_can_follow_is_cut_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cut further ahead than the lead of a bridged player replaces the item for it too."""
+    player = _player()
+    player.mass.streams.audio.fade_into_pending.return_value = False
+    session, push_stream, playback = await _send_ahead_and_stall(monkeypatch, player)
+    player.api.group.clients = [_bridged_client(replace_lead_ms=50)]
+    player.mass.player_queues.get_next_item.side_effect = _next_item_in(["item-1", "item-3"])
+
+    assert await session.replace_next_media(_media("item-3")) is True
+    await playback
+
+    assert push_stream.cleared_from == [_T0 + 1_000_000]
+
+
 async def test_a_replacement_of_an_item_already_faded_into_leaves_the_stream_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -950,7 +1077,9 @@ def _two_rates_session(
     monkeypatch.setattr(
         session,
         "_get_item_streamdetails",
-        lambda media: SimpleNamespace(sample_rate=rates[media.queue_item_id], seek_position=0),
+        lambda media: SimpleNamespace(
+            sample_rate=rates[media.queue_item_id], seek_position=0, is_realtime=False
+        ),
     )
     monkeypatch.setattr(
         session,

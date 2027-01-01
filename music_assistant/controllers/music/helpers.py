@@ -8,11 +8,10 @@ from dataclasses import fields, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
-from music_assistant_models.enums import ExternalID, ImageType
+from music_assistant_models.enums import ExternalID, ImageType, ProviderFeature
 from music_assistant_models.errors import InvalidProviderID, InvalidProviderURI
-from music_assistant_models.helpers import create_safe_string, get_global_cache_value
+from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import (
-    Artist,
     Audiobook,
     ItemMapping,
     MediaItemMetadata,
@@ -23,7 +22,6 @@ from music_assistant_models.media_items import (
     Track,
 )
 from music_assistant_models.media_items.metadata import LifeSpan
-from music_assistant_models.unique_list import UniqueList
 
 from music_assistant.helpers.datetime import from_utc_timestamp
 from music_assistant.helpers.external_ids import is_valid_isrc
@@ -32,7 +30,7 @@ from music_assistant.helpers.uri import canonical_provider_url, discogs_id_from_
 from music_assistant.helpers.util import parse_optional_bool
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Collection, Iterable, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
     from music_assistant_models.enums import MediaType
@@ -130,6 +128,42 @@ def search_name_match_clause(
     )
 
 
+def copy_search_providers(
+    providers: Iterable[MusicProvider],
+    media_type: MediaType,
+    mappings: Iterable[ProviderMapping],
+    allowed: Collection[str] | None,
+    preferred: Collection[str],
+) -> list[MusicProvider]:
+    """
+    Return the streaming services to search for a copy of an item, in search order.
+
+    One account of each service the item has no copy on, the playback user's own accounts first.
+
+    :param providers: The music providers to choose from.
+    :param media_type: The media type of the item.
+    :param mappings: The copies the item has.
+    :param allowed: The provider instances that may serve the playback, None for all.
+    :param preferred: The provider instances the playback user owns.
+    """
+    known_domains = {mapping.provider_domain for mapping in mappings}
+    candidates: dict[str, MusicProvider] = {}
+    # one account per service: a copy found on it widens to its other accounts anyway
+    for provider in sorted(providers, key=lambda provider: provider.instance_id not in preferred):
+        if (
+            provider.domain in known_domains
+            or provider.domain in candidates
+            or (allowed is not None and provider.instance_id not in allowed)
+            or not provider.available
+            or not provider.is_streaming_provider
+            or ProviderFeature.SEARCH not in provider.supported_features
+            or media_type not in provider.supported_media_types
+        ):
+            continue
+        candidates[provider.domain] = provider
+    return list(candidates.values())
+
+
 @asynccontextmanager
 async def genre_lookup_table(
     database: DatabaseConnection, raw_name_to_genres: Mapping[str, Sequence[int]]
@@ -167,46 +201,6 @@ async def genre_lookup_table(
             # shared connection is still in progress
             await database.execute(f"DELETE FROM {_GENRE_LOOKUP_TABLE}")
             await database.commit()
-
-
-def sort_search_result[SortItemT: MediaItemType | ItemMapping](
-    search_query: str,
-    items: Sequence[SortItemT],
-) -> UniqueList[SortItemT]:
-    """Sort search results on priority/preference."""
-    scored_items: list[tuple[int, SortItemT]] = []
-    # search results are already sorted by (streaming) providers on relevance
-    # but we prefer exact name matches and library items so we simply put those
-    # on top of the list.
-    safe_title_str = create_safe_string(search_query)
-    if " - " in search_query:
-        artist_name, title_alt = search_query.split(" - ", 1)
-        safe_title_alt = create_safe_string(title_alt)
-        safe_artist_str = create_safe_string(artist_name)
-    else:
-        safe_artist_str = None
-        safe_title_alt = None
-    for item in items:
-        score = 0
-        if create_safe_string(item.name) not in (safe_title_str, safe_title_alt):
-            # literal name match is mandatory to get a score at all
-            continue
-        # bonus point if artist provided and exact match
-        if safe_artist_str:
-            artist: Artist | ItemMapping
-            for artist in getattr(item, "artists", []):
-                if create_safe_string(artist.name) == safe_artist_str:
-                    score += 1
-        # bonus point for library items
-        if item.provider == "library":
-            score += 1
-        scored_items.append((score, item))
-    scored_items.sort(key=lambda x: x[0], reverse=True)
-    # combine it all with uniquelist, so this will deduplicated by default
-    # note that streaming provider results are already (most likely) sorted on relevance
-    # so we add all remaining items in their original order. We just prioritize
-    # exact name matches and library items.
-    return UniqueList([*[x[1] for x in scored_items], *items])
 
 
 def filter_search_results(
@@ -394,6 +388,22 @@ def sibling_instance_mappings(
             copies.append(replace(mapping, provider_instance=instance.instance_id, in_library=None))
             mapped_instances.add(instance.instance_id)
     return copies
+
+
+def is_only_source(provider_instance: str, stored_mappings: Collection[ProviderMapping]) -> bool:
+    """
+    Return whether a provider instance is the only source of a library item's details.
+
+    An item linked to several accounts of one streaming service has a single source.
+
+    :param provider_instance: The instance id of the provider that reports the item.
+    :param stored_mappings: The provider mappings stored for the library item.
+    """
+    # the accounts of a streaming service share its catalog, so the same id is the same item
+    sources = {(x.provider_domain, x.item_id) for x in stored_mappings}
+    return len(sources) == 1 and any(
+        x.provider_instance == provider_instance for x in stored_mappings
+    )
 
 
 async def provider_mappings_from_urls(

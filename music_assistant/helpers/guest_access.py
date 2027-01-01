@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from music_assistant_models.auth import UserRole
+from music_assistant_models.auth import AuthProviderType, UserRole
 from music_assistant_models.errors import InvalidDataError
 
 if TYPE_CHECKING:
@@ -96,14 +96,27 @@ def build_join_url(mass: MusicAssistant, code: str) -> str:
     :param code: The join code to embed in the URL.
     :return: The guest join URL.
     """
+    return build_web_app_url(mass, f"join={code}")
+
+
+def build_web_app_url(mass: MusicAssistant, query: str) -> str:
+    """
+    Build a URL that opens the web app of this server on another device, such as a phone.
+
+    Prefers the configured external URL, then remote access (via WebRTC), which both work
+    from anywhere. Otherwise, returns a local URL that only works on the same network.
+
+    :param mass: MusicAssistant instance.
+    :param query: The (URL-encoded) query to add to the URL.
+    """
     if external_url := mass.webserver.external_url:
-        return f"{external_url}/?join={code}"
+        return f"{external_url}/?{query}"
     remote_access = mass.webserver.remote_access
     if remote_access.is_enabled and remote_access.remote_id:
-        return f"https://app.music-assistant.io/?remote_id={remote_access.remote_id}&join={code}"
+        return f"https://app.music-assistant.io/?remote_id={remote_access.remote_id}&{query}"
     base_url = mass.webserver.base_url
     assert base_url  # for type-checker only
-    return f"{base_url}/?join={code}"
+    return f"{base_url}/?{query}"
 
 
 def credential_owner(user: User) -> str:
@@ -151,7 +164,7 @@ def is_session_scoped_owner(owner: str) -> bool:
 
 async def revoke_guest_access(mass: MusicAssistant, username: str) -> tuple[int, int]:
     """
-    Revoke all join codes and auth tokens for the guest user with the given username.
+    Revoke all join codes, auth tokens and any password for the guest user with the given username.
 
     Active WebSocket connections of the guest user are disconnected so guests
     are immediately logged out and can not reconnect. This includes a disabled
@@ -165,5 +178,8 @@ async def revoke_guest_access(mass: MusicAssistant, username: str) -> tuple[int,
     if not (user := await auth.get_user_by_username(username, include_disabled=True)):
         return (0, 0)
     codes_revoked = await auth.revoke_join_codes(user)
+    if user.role == UserRole.GUEST:
+        # the builtin login link holds the password hash, unlinking it removes the password
+        await auth.unlink_provider(user.user_id, AuthProviderType.BUILTIN)
     tokens_revoked = await auth.revoke_tokens_for_user(user)
     return (codes_revoked, tokens_revoked)

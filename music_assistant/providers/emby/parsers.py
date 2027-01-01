@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from music_assistant_models.enums import ContentType, ImageType
+from music_assistant_models.enums import ContentType, ExternalID, ImageType
+from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -43,9 +44,13 @@ from music_assistant.providers.emby.const import (
     ITEM_KEY_PRIMARY_IMAGE_ITEM_ID,
     ITEM_KEY_PRIMARY_IMAGE_TAG,
     ITEM_KEY_PRODUCTION_YEAR,
+    ITEM_KEY_PROVIDER_IDS,
     ITEM_KEY_RUNTIME_TICKS,
     ITEM_KEY_TYPE,
     ITEM_KEY_USER_DATA,
+    PROVIDER_ID_MUSICBRAINZ_ALBUM,
+    PROVIDER_ID_MUSICBRAINZ_ARTIST,
+    PROVIDER_ID_MUSICBRAINZ_RELEASE_GROUP,
     USER_DATA_KEY_IS_FAVORITE,
     USER_DATA_KEY_LAST_PLAYED_DATE,
     USER_DATA_KEY_PLAYBACK_POSITION_TICKS,
@@ -87,21 +92,23 @@ def parse_track(
                 )
             )
 
-    album_id = str(item.get(ITEM_KEY_ALBUM_ID))
-    album_name = str(item.get(ITEM_KEY_ALBUM_NAME))
-
-    album = Album(
-        item_id=album_id,
-        name=album_name,
-        provider=instance_id,
-        provider_mappings={
-            ProviderMapping(
-                item_id=album_id,
-                provider_domain=provider.domain,
-                provider_instance=instance_id,
-            )
-        },
-    )
+    # a song without an album tag has no AlbumId; it must not get an album called "None"
+    album: Album | None = None
+    if raw_album_id := item.get(ITEM_KEY_ALBUM_ID):
+        album_id = str(raw_album_id)
+        album_name = item.get(ITEM_KEY_ALBUM_NAME) or f"Unknown Album ({album_id})"
+        album = Album(
+            item_id=album_id,
+            name=str(album_name),
+            provider=instance_id,
+            provider_mappings={
+                ProviderMapping(
+                    item_id=album_id,
+                    provider_domain=provider.domain,
+                    provider_instance=instance_id,
+                )
+            },
+        )
 
     duration = int(item.get(ITEM_KEY_RUNTIME_TICKS, 0) / 10000000)  # Convert ticks to seconds
     track_number = int(item.get(ITEM_KEY_INDEX_NUMBER, 0))
@@ -195,6 +202,10 @@ def parse_artist(
     if genres := item.get(ITEM_KEY_GENRES):
         artist.metadata.genres = set(genres)
 
+    _add_musicbrainz_ids(
+        provider, artist, item, {PROVIDER_ID_MUSICBRAINZ_ARTIST: ExternalID.MB_ARTIST}
+    )
+
     return artist
 
 
@@ -274,6 +285,17 @@ def parse_album(
 
     if genres := item.get(ITEM_KEY_GENRES):
         album.metadata.genres = set(genres)
+
+    # with these MusicBrainz looks the album up directly instead of searching it by name
+    _add_musicbrainz_ids(
+        provider,
+        album,
+        item,
+        {
+            PROVIDER_ID_MUSICBRAINZ_ALBUM: ExternalID.MB_ALBUM,
+            PROVIDER_ID_MUSICBRAINZ_RELEASE_GROUP: ExternalID.MB_RELEASEGROUP,
+        },
+    )
 
     return album
 
@@ -442,6 +464,34 @@ def parse_stream_details(
         channels=int(audio_stream.get(AUDIO_STREAM_CHANNELS, 2)),
         bit_rate=audio_stream.get(AUDIO_STREAM_BIT_RATE),
     )
+
+
+def _add_musicbrainz_ids(
+    provider: EmbyProvider,
+    media_item: Album | Artist,
+    item: dict[str, Any],
+    external_ids: dict[str, ExternalID],
+) -> None:
+    """
+    Add the MusicBrainz ids Emby holds for an item to the media item, skipping invalid ones.
+
+    :param provider: The Emby provider, for logging.
+    :param media_item: The parsed media item to add the ids to.
+    :param item: The raw Emby item.
+    :param external_ids: The Emby ProviderIds keys to read, with the external id type each one is.
+    """
+    provider_ids = item.get(ITEM_KEY_PROVIDER_IDS)
+    if not isinstance(provider_ids, dict):
+        return
+    for provider_id_key, external_id_type in external_ids.items():
+        if not (value := provider_ids.get(provider_id_key)):
+            continue
+        try:
+            media_item.add_external_id(external_id_type, str(value))
+        except InvalidDataError:
+            provider.logger.warning(
+                "Emby has an invalid %s id for %s: %s", provider_id_key, media_item.name, value
+            )
 
 
 def _person_name(person: dict[str, Any]) -> str | None:

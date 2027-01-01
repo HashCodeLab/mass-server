@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,6 +12,7 @@ from music_assistant_models.media_items import Artist, ItemMapping, Track, Uniqu
 from music_assistant_models.media_items.provider_mapping import ProviderMapping
 
 from music_assistant.controllers.player_queues.autoplay import Autoplay, AutoplayMode
+from music_assistant.controllers.player_queues.media_resolver import ArtistTracks
 from music_assistant.controllers.player_queues.queue_loader import QueueLoaderMixin
 
 
@@ -123,7 +125,9 @@ async def test_no_similar_artist_left() -> None:
     assert await autoplay.get_similar_artists(_queue()) == []
 
 
-def _loader(similar: list[Artist], tracks: dict[str, list[Track]]) -> Any:
+def _loader(
+    similar: list[Artist], tracks: dict[str, list[Track]], plays_albums: bool = False
+) -> Any:
     """Build a queue loader stand-in in the similar artists mode."""
     abba = _artist("ABBA")
     loader = MagicMock()
@@ -138,13 +142,16 @@ def _loader(similar: list[Artist], tracks: dict[str, list[Track]]) -> Any:
     }
     loader._autoplay.resolve_mode.return_value = AutoplayMode.SIMILAR_ARTISTS
     loader._autoplay.get_similar_artists = AsyncMock(return_value=similar)
-    loader._media_resolver.get_artist_tracks = AsyncMock(
-        side_effect=lambda artist: tracks[artist.name]
+    loader._media_resolver.resolve_artist_tracks = AsyncMock(
+        side_effect=lambda artist: ArtistTracks(tracks[artist.name], plays_albums=plays_albums)
     )
     loader._fill_autoplay_similar_artist = lambda queue_id: (
         QueueLoaderMixin._fill_autoplay_similar_artist(loader, queue_id)
     )
     loader.load = AsyncMock()
+    loader._append_autoplay_items = lambda queue_id, queue_items: (
+        QueueLoaderMixin._append_autoplay_items(loader, queue_id, queue_items)
+    )
     return loader
 
 
@@ -161,30 +168,46 @@ async def _fill(loader: Any, disliked: set[str] | None = None) -> None:
         ),
         patch(
             "music_assistant.controllers.player_queues.queue_loader.build_queue_item",
-            side_effect=lambda _queue_id, item, origin, **_kwargs: (
-                item.name,
-                origin.container.name,
+            side_effect=lambda _queue_id, item, origin, **_kwargs: SimpleNamespace(
+                name=item.name, artist=origin.container.name
             ),
         ),
     ):
         await QueueLoaderMixin._fill_autoplay_music_tracks(loader, "q1")
 
 
-async def test_queues_the_similar_artist_the_same_way_as_playing_it() -> None:
-    """The similar artist's tracks are added in the order playing that artist gives them."""
+def _added(loader: Any) -> list[tuple[str, str]]:
+    """Return the name and artist of each track the refill added."""
+    return [(item.name, item.artist) for item in loader.load.await_args.args[1]]
+
+
+async def test_queues_the_albums_of_a_similar_artist_in_their_order() -> None:
+    """A similar artist that plays its albums is added in the order playing it gives them."""
+    bee_gees = _artist("Bee Gees")
+    loader = _loader(
+        [bee_gees],
+        {"Bee Gees": [_track("Stayin' Alive", bee_gees), _track("Night Fever", bee_gees)]},
+        plays_albums=True,
+    )
+
+    await _fill(loader)
+
+    assert _added(loader) == [("Stayin' Alive", "Bee Gees"), ("Night Fever", "Bee Gees")]
+    assert loader.load.await_args.kwargs == {"insert_at_index": 1}
+
+
+async def test_queues_the_tracks_of_a_similar_artist_as_a_mix() -> None:
+    """A similar artist's tracks, ranked or not, are mixed before they are added."""
     bee_gees = _artist("Bee Gees")
     loader = _loader(
         [bee_gees],
         {"Bee Gees": [_track("Stayin' Alive", bee_gees), _track("Night Fever", bee_gees)]},
     )
 
-    await _fill(loader)
+    with patch.object(random, "shuffle", list.reverse):
+        await _fill(loader)
 
-    assert loader.load.await_args.args[1] == [
-        ("Stayin' Alive", "Bee Gees"),
-        ("Night Fever", "Bee Gees"),
-    ]
-    assert loader.load.await_args.kwargs == {"insert_at_index": 2}
+    assert _added(loader) == [("Night Fever", "Bee Gees"), ("Stayin' Alive", "Bee Gees")]
 
 
 async def test_leaves_out_disliked_tracks() -> None:
@@ -197,7 +220,7 @@ async def test_leaves_out_disliked_tracks() -> None:
 
     await _fill(loader, disliked={"Stayin' Alive"})
 
-    assert loader.load.await_args.args[1] == [("Night Fever", "Bee Gees")]
+    assert _added(loader) == [("Night Fever", "Bee Gees")]
 
 
 async def test_adds_nothing_without_a_similar_artist() -> None:
@@ -214,16 +237,16 @@ async def test_tries_the_next_artist_when_one_fails_to_load() -> None:
     boney_m, bee_gees = _artist("Boney M."), _artist("Bee Gees")
     loader = _loader([boney_m, bee_gees], {})
 
-    async def artist_tracks(artist: Artist) -> list[Track]:
+    async def artist_tracks(artist: Artist) -> ArtistTracks:
         if artist is boney_m:
             raise MusicAssistantError("failed")
-        return [_track("Night Fever", bee_gees)]
+        return ArtistTracks([_track("Night Fever", bee_gees)], plays_albums=False)
 
-    loader._media_resolver.get_artist_tracks.side_effect = artist_tracks
+    loader._media_resolver.resolve_artist_tracks.side_effect = artist_tracks
 
     await _fill(loader)
 
-    assert loader.load.await_args.args[1] == [("Night Fever", "Bee Gees")]
+    assert _added(loader) == [("Night Fever", "Bee Gees")]
 
 
 async def test_adds_a_similar_artist_to_a_queue_started_from_a_genre() -> None:
@@ -234,4 +257,4 @@ async def test_adds_a_similar_artist_to_a_queue_started_from_a_genre() -> None:
 
     await _fill(loader)
 
-    assert loader.load.await_args.args[1] == [("Night Fever", "Bee Gees")]
+    assert _added(loader) == [("Night Fever", "Bee Gees")]

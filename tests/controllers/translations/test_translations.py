@@ -47,6 +47,7 @@ from scripts.build_translations import (
     _find_duplicate_keys,
     _flatten_into,
     _resolve_references,
+    build_translation_references,
     build_translations_source,
 )
 
@@ -66,6 +67,8 @@ def _make_controller() -> TranslationController:
     ctrl._locale_locks = {}
     ctrl._available_locales = {SOURCE_LANGUAGE}
     ctrl._provider_strings = {}
+    ctrl._references = {}
+    ctrl._provider_references = {}
     return ctrl
 
 
@@ -105,7 +108,7 @@ def test_namespaced_translation_key() -> None:
 
 def test_resolve_references_validated_and_omitted() -> None:
     """A reference reuses an existing string: its target is validated and the key is omitted."""
-    resolved = _resolve_references(
+    source, references = _resolve_references(
         {
             "common.media.recommendations.recommended_tracks.name": "Recommended tracks",
             "provider.deezer.media.recommendations.recommended_tracks.name": (
@@ -113,9 +116,14 @@ def test_resolve_references_validated_and_omitted() -> None:
             ),
         }
     )
-    # the shared (target) string stays; the referencing key is dropped (resolved via the fallback)
-    assert resolved == {
+    # the shared (target) string stays; the referencing key only maps to it
+    assert source == {
         "common.media.recommendations.recommended_tracks.name": "Recommended tracks",
+    }
+    assert references == {
+        "provider.deezer.media.recommendations.recommended_tracks.name": (
+            "common.media.recommendations.recommended_tracks.name"
+        ),
     }
 
 
@@ -258,6 +266,45 @@ def test_get_translation_name_bare_fallback() -> None:
     assert ctrl.get_translation("provider.ytmusic.media.mixes.name") == "Your Mixes"
 
 
+def test_get_translation_follows_a_reference() -> None:
+    """A key that reuses another text resolves to that text, or else to a translation of its own."""
+    ctrl = _make_controller()
+    ctrl._source = {
+        "common.config_entries.email.label": "Email",
+        "common.config_entries.username.label": "Username",
+    }
+    ctrl._locales = {
+        "nl": {
+            "common.config_entries.email.label": "E-mail",
+            "common.config_entries.username.label": "Gebruikersnaam",
+            "provider.musicme.config_entries.username.label": "Gebruikersnaam",
+        },
+        "de": {"provider.musicme.config_entries.username.label": "E-Mail"},
+        "fr": {"common.config_entries.username.label": "Nom d'utilisateur"},
+    }
+    ctrl._references = {
+        "provider.musicme.config_entries.username.label": "common.config_entries.email.label"
+    }
+    key = "config_entries.username.label"
+    assert ctrl.get_translation(key, owner="musicme") == "Email"
+    assert ctrl.get_translation(key, "nl", owner="musicme--abc") == "E-mail"
+    assert ctrl.get_translation(key, "de", owner="musicme") == "E-Mail"
+    # an untranslated reference keeps the English text it reuses, not the key's common text
+    assert ctrl.get_translation(key, "fr", owner="musicme") == "Email"
+    # an owner without the reference keeps the common text of the key itself
+    assert ctrl.get_translation(key, owner="spotify") == "Username"
+
+
+def test_every_reference_resolves_to_its_target_text() -> None:
+    """Each referencing key of the built-in strings resolves to the text it reuses."""
+    ctrl = _make_controller()
+    ctrl._source = build_translations_source()
+    ctrl._references = build_translation_references()
+    assert ctrl._references
+    for key, target in ctrl._references.items():
+        assert ctrl.get_translation(key) == ctrl._source[target], key
+
+
 @pytest.mark.asyncio
 async def test_catalog_loading_and_lazy_locale(
     tmp_path: object, monkeypatch: pytest.MonkeyPatch
@@ -294,6 +341,22 @@ async def test_catalog_loading_and_lazy_locale(
     assert "nl" in ctrl._locales
     assert ctrl.get_translation("provider.demo.media.mixes", "nl") == "Jouw mixes"
     assert ctrl.get_translation("common.settings.username.label", "nl") == "Gebruikersnaam"
+
+
+async def test_empty_translation_falls_back_to_english(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text that a locale file leaves empty reads in English."""
+    (tmp_path / "en.json").write_text('{"common.media.genre.blues.name": "Blues"}')
+    (tmp_path / "pt_PT.json").write_text('{"common.media.genre.blues.name": ""}')
+    monkeypatch.setattr(translations_module, "TRANSLATIONS_PATH", str(tmp_path))
+    monkeypatch.setattr(translations_module, "SOURCE_FILE", str(tmp_path / "en.json"))
+
+    ctrl = _make_controller()
+    await ctrl.setup(None)  # type: ignore[arg-type]
+    await ctrl.ensure_locale_loaded("pt_PT")
+
+    assert ctrl.get_translation("common.media.genre.blues.name", "pt_PT") == "Blues"
 
 
 def _nl_controller() -> TranslationController:
@@ -507,7 +570,7 @@ def test_core_owned_strings_moved_out_of_common() -> None:
     )
     # stream-server config entries moved to core.streams
     assert "core.streams.config_entries.publish_ip.label" in source
-    assert "core.streams.config_entries.background_scan_concurrency.label" in source
+    assert "core.streams.config_entries.analysis_speed.label" in source
     assert "core.streams.config_entries.volume_normalization_radio.label" in source
     # none of the relocated keys remain in common
     assert not any(key.startswith("common.background_task.") for key in source)
@@ -539,6 +602,23 @@ def test_setup_flow_finish_library_sync_is_shared() -> None:
         serialized["description"]
         == ctrl._source["common.setup_flow.finish_library_sync.description"]
     )
+
+
+@pytest.mark.parametrize("reason", ["timed_out", "replaced", "internal_error"])
+def test_setup_flow_abort_reasons_are_shared(reason: str) -> None:
+    """A setup that the engine ends says why, for a provider without texts for it."""
+    ctrl = _make_controller()
+    ctrl._source = build_translations_source()
+    step = SetupFlowStep(
+        flow_id="test",
+        step_id="abort",
+        type=FlowStepType.ABORT,
+        reason=reason,
+        translation_owner="provider.qobuz",
+    )
+    with _active_resolver(ctrl, None):
+        serialized = step.to_dict()
+    assert serialized["reason"] == ctrl._source[f"common.setup_flow.abort.{reason}"]
 
 
 def test_setup_flow_field_errors_are_shared() -> None:
@@ -730,6 +810,7 @@ def _error_keys_of(package: str) -> list[tuple[str, str, str, int | None]]:
     owners = {
         "self.translation_owner": own,
         "translation_owner": own,
+        "self.queues.translation_owner": own,
         "self.mass.players.translation_owner": "core.players",
         "self.players.translation_owner": "core.players",
     }
@@ -817,6 +898,7 @@ async def test_build_translations_matches_runtime_source() -> None:
     ctrl = _make_controller()
     await ctrl.setup(None)  # type: ignore[arg-type]  # scans the real repo authoring files
     assert ctrl._source == build_translations_source()
+    assert ctrl._references == build_translation_references()
 
 
 def test_media_names_are_keyed_by_media_type() -> None:

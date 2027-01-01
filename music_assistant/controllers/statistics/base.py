@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -15,6 +16,7 @@ from music_assistant_models.errors import (
     UserNotFoundError,
 )
 from music_assistant_models.helpers import get_global_cache_value
+from music_assistant_models.media_items import Genre
 
 from music_assistant.constants import DB_TABLE_PROVIDER_MAPPINGS
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
@@ -29,6 +31,8 @@ if TYPE_CHECKING:
     from music_assistant_models.media_items import ItemMapping
 
 MAX_STATISTICS_RESULT_LIMIT = 500
+# End of the rolling periods, which also count plays stamped after now (clock skew)
+OPEN_END_TIMESTAMP = math.inf
 
 
 def validate_statistics_limit(limit: int) -> int:
@@ -36,6 +40,23 @@ def validate_statistics_limit(limit: int) -> int:
     if limit < 1:
         raise InvalidDataError("Statistics limit must be at least 1")
     return min(limit, MAX_STATISTICS_RESULT_LIMIT)
+
+
+def genre_name_key(row: Mapping[str, Any]) -> str:
+    """
+    Return the translation key of a genre's name, the one the library shows the genre with.
+
+    :param row: The item_id, name, translation_key and content_type of the genre.
+    """
+    content_type = row["content_type"]
+    return Genre(
+        item_id=str(row["item_id"]),
+        provider="library",
+        name=row["name"],
+        provider_mappings=set(),
+        translation_key=row["translation_key"],
+        content_type=MediaType(content_type) if content_type else None,
+    ).name_translation_key
 
 
 class _StatisticsBase(CoreController):
@@ -77,8 +98,8 @@ class _StatisticsBase(CoreController):
             user_ids.append(resolved.user_id)
         return user_ids
 
-    async def _set_library_item_availability(self, items: list[ItemMapping]) -> None:
-        """Apply current library availability to historical item references."""
+    async def _refresh_item_references(self, items: list[ItemMapping]) -> None:
+        """Set current availability on historical item references and fill in missing artwork."""
         library_items: dict[MediaType, list[ItemMapping]] = {}
         provider_items: dict[MediaType, list[ItemMapping]] = {}
         for item in items:
@@ -112,9 +133,14 @@ class _StatisticsBase(CoreController):
                 limit=0,
                 in_library_only=False,
             )
-            available_ids = {item.item_id for item in current_items if item.available}
+            current_items_by_id = {current.item_id: current for current in current_items}
             for item in references:
-                item.available = item.item_id in available_ids
+                if (current := current_items_by_id.get(item.item_id)) is None:
+                    continue
+                item.available = current.available
+                # a stored reference can lack artwork, like the artist credits of a library track
+                if item.image is None:
+                    item.image = current.image
 
         for media_type, references in provider_items.items():
             available_providers = get_global_cache_value("available_providers") or set()

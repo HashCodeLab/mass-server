@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import platform
 import plistlib
@@ -13,17 +14,27 @@ from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import ClientError, ClientTimeout
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, MediaType, RepeatMode
 from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.player import PlayerSource
 
 from music_assistant.constants import CONF_SYNC_ADJUST
 from music_assistant.helpers.process import check_output
-from music_assistant.helpers.util import format_ip_for_url
+from music_assistant.helpers.util import format_ip_for_url, is_valid_mac_address
 
-from .constants import AIRPLAY_BUFFER_DEPTH_DEFAULTS, AIRPLAY_DISCOVERY_TYPE
+from .constants import (
+    AIRPLAY_AAC_BIT_RATE,
+    AIRPLAY_AAC_FORMAT,
+    AIRPLAY_BUFFER_DEPTH_DEFAULTS,
+    AIRPLAY_DISCOVERY_TYPE,
+    AIRPLAY_VOLUME_DB_PER_POINT,
+    AirPlayRemoteCommand,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import PlayerConfig
+    from music_assistant_models.player import PlayerMedia
+    from music_assistant_models.player_queue import PlayerQueue
     from zeroconf.asyncio import AsyncServiceInfo
 
     from music_assistant.helpers.timeline_clock import TimelineClock
@@ -37,9 +48,18 @@ _COMPANION_PAIRING_WITH_PIN = 0x4000
 # of an unsigned download), and a wedged binary would otherwise block provider load or
 # a stream start indefinitely.
 _CLI_BINARY_CHECK_TIMEOUT = 15.0
-# Bound the /info capability probe: it runs in the discovery path, and a receiver
+# Bound the /info probe: it runs in the discovery path, and a receiver
 # that is slow to answer must not hold up player registration.
 _INFO_PROBE_TIMEOUT = 5.0
+# Samsung receivers read an AirPlay volume as linear amplitude: their level 0 is the
+# amplitude of -30 dB, the bottom of the AirPlay scale, and their level 100 that of 0 dB.
+_SAMSUNG_MIN_AMPLITUDE = 10 ** (-30 / 20)
+_PCM_SAMPLE_SIZES: dict[ContentType, int] = {
+    ContentType.PCM_S16LE: 2,
+    ContentType.PCM_S24LE: 3,
+    ContentType.PCM_S32LE: 4,
+    ContentType.PCM_F32LE: 4,
+}
 
 
 def cli_clock_time(clock: TimelineClock) -> float:
@@ -89,6 +109,26 @@ def convert_airplay_volume(value: float) -> int:
     value = max(airplay_min, min(airplay_max, value))
     portion = (value - airplay_min) * 100.0 / (airplay_max - airplay_min)
     return max(0, min(100, round(portion)))
+
+
+def samsung_level_to_airplay_volume(level: int) -> float:
+    """
+    Return the AirPlay volume (dB) that a Samsung receiver plays at the given level.
+
+    :param level: The level of the device, 0 to 100.
+    """
+    portion = max(0, min(100, level)) / 100
+    return 20 * math.log10(_SAMSUNG_MIN_AMPLITUDE + portion * (1 - _SAMSUNG_MIN_AMPLITUDE))
+
+
+def airplay_volume_to_samsung_level(value: float) -> int:
+    """
+    Return the level (0 to 100) a Samsung receiver is at for the given AirPlay volume.
+
+    :param value: The AirPlay volume in dB.
+    """
+    portion = (10 ** (value / 20) - _SAMSUNG_MIN_AMPLITUDE) / (1 - _SAMSUNG_MIN_AMPLITUDE)
+    return max(0, min(100, round(portion * 100)))
 
 
 def get_model_info(info: AsyncServiceInfo) -> tuple[str, str]:  # noqa: PLR0911, C901
@@ -220,6 +260,41 @@ def is_apple_tv(manufacturer: str, model: str) -> bool:
 def is_homepod(manufacturer: str, model: str) -> bool:
     """Check if a device identifies as a HomePod."""
     return manufacturer.lower().startswith("apple") and "homepod" in model.lower()
+
+
+def is_homeview(manufacturer: str, model: str) -> bool:
+    """Check if a device identifies as a HomeView."""
+    return manufacturer.lower().startswith("apple") and "homeview" in model.lower()
+
+
+def is_samsung(manufacturer: str) -> bool:
+    """Check if a device identifies as a Samsung receiver."""
+    return manufacturer.lower().startswith("samsung")
+
+
+def level_to_stored_volume(manufacturer: str, level: int) -> float:
+    """
+    Return the value to store for a level of a receiver, on the even AirPlay scale.
+
+    :param manufacturer: Device manufacturer from discovery.
+    :param level: The level of the receiver, 0 to 100.
+    """
+    if is_samsung(manufacturer):
+        # two decimals, as whole points are too coarse to give every level back
+        return round(100 + samsung_level_to_airplay_volume(level) / AIRPLAY_VOLUME_DB_PER_POINT, 2)
+    return level
+
+
+def stored_volume_to_level(manufacturer: str, stored_volume: float) -> int:
+    """
+    Return the level (0 to 100) of a receiver for a value stored on the even AirPlay scale.
+
+    :param manufacturer: Device manufacturer from discovery.
+    :param stored_volume: The stored value.
+    """
+    if is_samsung(manufacturer):
+        return airplay_volume_to_samsung_level((stored_volume - 100) * AIRPLAY_VOLUME_DB_PER_POINT)
+    return int(stored_volume)
 
 
 def default_hires_enabled(manufacturer: str, model: str) -> bool:
@@ -382,29 +457,77 @@ def supports_mrp_service(discovery_info: AsyncServiceInfo | None) -> bool:
     return match is None or int(match.group(1)) < 19
 
 
-async def probe_audio_formats(mass: MusicAssistant, host: str, port: int) -> int:
+def convert_hap_credentials(
+    airplay_credentials: str, controller_id: str, accessory_id: str
+) -> str | None:
     """
-    Return the audio formats an AirPlay 2 receiver advertises, as a bitmask.
+    Return the credentials of a cliairplay streaming pairing in pyatv's HAP format.
 
-    Zero when the device is unreachable or publishes no format tables.
+    :param airplay_credentials: The credentials cliairplay's pair-setup produced: 192 hex
+        characters holding the controller's Ed25519 key (seed, then public key) followed
+        by the accessory's long-term public key.
+    :param controller_id: The identifier the controller paired with (the DACP id).
+    :param accessory_id: The HAP pairing identifier of the accessory.
+    :return: The ``ltpk:ltsk:atv_id:client_id`` string pyatv connects with, None for
+        malformed input.
+    """
+    try:
+        raw = bytes.fromhex(airplay_credentials)
+    except ValueError:
+        return None
+    if len(raw) != 96 or not controller_id or not accessory_id:
+        return None
+    return ":".join(
+        part.hex() for part in (raw[64:], raw[:32], accessory_id.encode(), controller_id.encode())
+    )
+
+
+@dataclass(frozen=True)
+class ReceiverInfo:
+    """What an AirPlay receiver says about itself in its /info response."""
+
+    # the device id it answers with, None when it does not say who it is
+    device_id: str | None = None
+    # the audio formats it advertises, as a bitmask; zero when it publishes no format tables
+    audio_formats: int = 0
+    # whether it lists AAC for its buffered stream, the only one that carries it
+    lists_aac: bool = False
+
+
+async def probe_receiver_info(mass: MusicAssistant, host: str, port: int) -> ReceiverInfo:
+    """
+    Return what the AirPlay receiver at an address says about itself.
+
+    The device id is None when the receiver does not say who it is: it does not answer,
+    refuses (as Apple devices do), answers with no valid plist or names no valid device id.
 
     :param mass: The MusicAssistant instance.
     :param host: Address of the receiver.
     :param port: Port of the receiver's _airplay._tcp service.
     """
-    # The tables live in the receiver's /info response, which is served
-    # unauthenticated, so this needs no pairing or credentials.
+    # The /info response is served unauthenticated, so this needs no pairing or credentials.
     url = f"http://{format_ip_for_url(host)}:{port}/info"
     try:
         async with mass.http_session.get(
             url, timeout=ClientTimeout(total=_INFO_PROBE_TIMEOUT)
         ) as resp:
             if resp.status != 200:
-                return 0
+                return ReceiverInfo()
             info = plistlib.loads(await resp.read())
     except ClientError, TimeoutError, plistlib.InvalidFileException, ValueError:
-        return 0
-    return _parse_format_tables(info) if isinstance(info, dict) else 0
+        return ReceiverInfo()
+    if not isinstance(info, dict):
+        return ReceiverInfo()
+    # the same id the device advertises as deviceid in its _airplay._tcp record
+    device_id = info.get("deviceID")
+    buffered_formats = _parse_format_table(info, "bufferStream")
+    return ReceiverInfo(
+        device_id=device_id
+        if isinstance(device_id, str) and is_valid_mac_address(device_id)
+        else None,
+        audio_formats=_parse_format_table(info, "audioStream") | buffered_formats,
+        lists_aac=bool(buffered_formats & AIRPLAY_AAC_FORMAT),
+    )
 
 
 async def get_cli_binary() -> str:
@@ -511,35 +634,118 @@ def serialize_txt_records(discovery_info: AsyncServiceInfo) -> str:
     return " ".join(pairs)
 
 
-def get_final_output_format(audio_format: AudioFormat) -> AudioFormat:
+def cli_frame_size(pcm_format: AudioFormat) -> int:
     """
-    Determine the output format ffmpeg must encode to for the cliairplay binary.
+    Return the size in bytes of one frame of the PCM the cliairplay binary is fed.
 
-    The cliairplay binary always uses ALAC encoding internally.
+    :param pcm_format: The PCM format fed to the binary's stdin.
+    """
+    # at 24-bit the binary is fed s32le, so the size follows the content type, not the bit depth
+    sample_size = _PCM_SAMPLE_SIZES.get(pcm_format.content_type, pcm_format.bit_depth // 8)
+    return sample_size * pcm_format.channels
+
+
+def get_final_output_format(audio_format: AudioFormat, codec: ContentType) -> AudioFormat:
+    """
+    Return the format the cliairplay binary sends to the receiver.
+
+    :param audio_format: The PCM format fed to the binary's stdin.
+    :param codec: The codec the binary encodes it in, ALAC or AAC.
     """
     return AudioFormat(
-        content_type=ContentType.ALAC,
+        content_type=codec,
         sample_rate=audio_format.sample_rate,
         bit_depth=audio_format.bit_depth,
         channels=audio_format.channels,
+        bit_rate=AIRPLAY_AAC_BIT_RATE if codec == ContentType.AAC else None,
     )
 
 
-def _parse_format_tables(info: dict[str, Any]) -> int:
-    """Return the union of the format tables in a receiver's /info response."""
+@dataclass(frozen=True)
+class RemoteControls:
+    """The controls a receiver offers for what plays."""
+
+    commands: list[AirPlayRemoteCommand]
+    # the state its shuffle and repeat buttons show
+    shuffle_enabled: bool = False
+    repeat_mode: RepeatMode = RepeatMode.OFF
+
+
+def supported_remote_commands(
+    playing: PlayerQueue | PlayerSource | None,
+    media: PlayerMedia | None,
+    *,
+    keeps_first_list: bool = False,
+) -> list[AirPlayRemoteCommand]:
+    """
+    Return the commands a receiver can offer for what plays.
+
+    A queue offers next and previous when it holds more than one item, or always to a receiver
+    that keeps its first list; seek only within an item with a known length; and shuffle and
+    repeat unless it plays radio or an audio source or orders itself (a dynamic queue). A
+    source offers what it supports. Where what plays cannot be paused, stop takes the place of
+    pause: a receiver shows one of the two.
+
+    :param playing: The queue that plays, else the source that plays; None when that is not
+        known, which offers what a queue does, without shuffle and repeat.
+    :param media: The media that plays.
+    :param keeps_first_list: Whether the receiver shows the commands of the first list it gets
+        for its whole session, also for what plays later in it (an Apple TV's own Now Playing
+        panel).
+    """
+    # radio has nothing to resume where it was paused
+    radio = media is not None and media.media_type == MediaType.RADIO
+    if not isinstance(playing, PlayerSource):
+        commands = [
+            AirPlayRemoteCommand.PLAY,
+            AirPlayRemoteCommand.STOP if radio else AirPlayRemoteCommand.PAUSE,
+        ]
+        if playing is None or playing.items > 1 or keeps_first_list:
+            commands += [AirPlayRemoteCommand.NEXT, AirPlayRemoteCommand.PREVIOUS]
+        if media is None or media.duration:
+            commands.append(AirPlayRemoteCommand.SEEK)
+        # a stream without an end, or a queue that orders itself, has no order to change
+        endless = media is not None and media.media_type in (
+            MediaType.RADIO,
+            MediaType.AUDIO_SOURCE,
+        )
+        if playing is not None and not playing.is_dynamic and not endless:
+            commands += [AirPlayRemoteCommand.SHUFFLE, AirPlayRemoteCommand.REPEAT]
+        return commands
+    can_pause = playing.can_play_pause and not radio
+    supported = {
+        # a stopped player starts a source that cannot pause again, unless only its device can
+        AirPlayRemoteCommand.PLAY: playing.can_play_pause or not playing.passive,
+        AirPlayRemoteCommand.PAUSE: can_pause,
+        AirPlayRemoteCommand.STOP: not can_pause,
+        AirPlayRemoteCommand.NEXT: playing.can_next_previous,
+        AirPlayRemoteCommand.PREVIOUS: playing.can_next_previous,
+        AirPlayRemoteCommand.SEEK: playing.can_seek,
+        AirPlayRemoteCommand.SHUFFLE: playing.can_shuffle,
+        AirPlayRemoteCommand.REPEAT: playing.can_repeat,
+    }
+    return [command for command, is_supported in supported.items() if is_supported]
+
+
+def _parse_format_table(info: dict[str, Any], stream: str) -> int:
+    """
+    Return the audio formats a receiver's /info response lists for a stream, as a bitmask.
+
+    :param info: The parsed /info response.
+    :param stream: The stream: audioStream (realtime) or bufferStream (buffered).
+    """
     # Each stream advertises its formats either as a list of bit indices in
     # supportedAudioFormatsExtended, or as a plain mask in the older
     # supportedFormats. A device can use a different shape per stream.
     extended = info.get("supportedAudioFormatsExtended")
     legacy = info.get("supportedFormats")
     formats = 0
-    for stream in ("audioStream", "bufferStream"):
-        if isinstance(extended, dict) and isinstance(bits := extended.get(stream), list):
-            for bit in bits:
-                if isinstance(bit, int) and 0 <= bit < 64:
-                    formats |= 1 << bit
-        elif isinstance(legacy, dict) and isinstance(mask := legacy.get(stream), int):
-            formats |= mask
+    if isinstance(extended, dict) and isinstance(bits := extended.get(stream), list):
+        for bit in bits:
+            if isinstance(bit, int) and 0 <= bit < 64:
+                formats |= 1 << bit
+    elif isinstance(legacy, dict) and isinstance(mask := legacy.get(stream), int):
+        formats = mask
     return formats
 
 

@@ -8,10 +8,12 @@ import logging
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar, final, overload
 
 from music_assistant_models.config_entries import UI_ONLY, ConfigValueType
-from music_assistant_models.enums import ConfigEntryType, EventType
+from music_assistant_models.enums import ConfigEntryType, EventType, ProviderType
 from music_assistant_models.errors import ActionUnavailable, UnsupportedFeaturedException
+from music_assistant_models.media_items import BrowseFolder
 
 from music_assistant.constants import CONF_LOG_LEVEL, CONF_PROVIDERS, MASS_LOGGER_NAME
+from music_assistant.helpers.provider_access import source_owner
 
 if TYPE_CHECKING:
     from aiohttp import web
@@ -21,7 +23,8 @@ if TYPE_CHECKING:
         ConfigEntry,
         ProviderConfig,
     )
-    from music_assistant_models.enums import ProviderFeature, ProviderStage, ProviderType
+    from music_assistant_models.enums import ProviderFeature, ProviderStage
+    from music_assistant_models.media_items import MediaItemType
     from music_assistant_models.provider import ProviderManifest
     from zeroconf import ServiceStateChange
     from zeroconf.asyncio import AsyncServiceInfo
@@ -29,6 +32,7 @@ if TYPE_CHECKING:
     from music_assistant.helpers.json import SerializableType
     from music_assistant.helpers.plugin_engines import EngineSetting
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.troubleshoot import TroubleshootProblem
 
 # TypeVar for config value type inference
 _ConfigValueT = TypeVar("_ConfigValueT", bound=ConfigValueType)
@@ -46,6 +50,8 @@ class Provider:
     # the AI engine settings of this provider, listed on the AI settings page; engine choices
     # kept in the provider's own data (such as the voice of an AI Radio host) are not listed
     engine_settings: ClassVar[tuple[EngineSetting, ...]] = ()
+    # Opt in to a shared Browse folder named by media.folder.<key>.name.
+    browse_group_translation_key: ClassVar[str | None] = None
 
     def __init__(
         self,
@@ -95,13 +101,24 @@ class Provider:
 
         Override to run the side effect for each ``ConfigEntryType.ACTION`` entry this
         provider declares. Return a ``ConfigActionResult`` to report the outcome (a message
-        to show and/or a url to open), or None when there is nothing to report. Raise to
+        to show, and/or a url or a path of this provider's page to open, as described for
+        ``handle_menu_action``), or None when there is nothing to report. Raise to
         report failure to the caller. Returning config entries re-renders the options page
         with those entries instead.
 
         :param action: The action id of the pressed button (an entry's ``action`` key).
         """
         raise ActionUnavailable(f"Unknown action: {action}")
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """
+        Return the problems the troubleshooter of this provider offers, as they apply right now.
+
+        Each problem shows as a card next to the ones the troubleshooter offers itself. Leave a
+        problem out while its settings can not help, such as with a setting that has no effect on
+        how this provider runs right now.
+        """
+        return []
 
     async def handle_menu_action(
         self, action_id: str, uri: str, player_id: str | None
@@ -113,8 +130,14 @@ class Provider:
         user who may use this provider instance and holds the scope of the action, with the uri
         of an item of one of the media types the action declares, and for an action that
         requires a player with a player that user may use. Return a ``ConfigActionResult`` to
-        report the outcome (a message to show and/or a url to open), or None when there is
-        nothing to report. Raise a ``MusicAssistantError`` to report that the action failed.
+        report the outcome (a message to show, and/or a url or a path of this provider's page to
+        open), or None when there is nothing to report. Raise a ``MusicAssistantError`` to report
+        that the action failed.
+
+        ``open_page`` is a path relative to the page this provider declares, with an optional
+        query (``f"item?uri={quote(uri)}"``). It is only opened for a user who holds the scope of
+        the page; the server leaves out a path that can leave the page, such as one that starts
+        with ``/``, or holds a ``..`` segment or an encoded slash (``%2F``) before its query.
 
         :param action_id: The id of the menu action in the manifest.
         :param uri: The uri of the media item the action was chosen for.
@@ -226,6 +249,18 @@ class Provider:
     ) -> None:
         """Handle MDNS service state callback."""
 
+    async def confirm_mdns_service_removed(self, name: str) -> bool:
+        """
+        Return whether a service that is gone from mDNS is really gone.
+
+        The provider only gets the removal when it is. It may take its time to ask the device:
+        other changes do not wait for the answer, so newer ones of this device can reach the
+        provider before the removal does.
+
+        :param name: The service instance name.
+        """
+        return True
+
     async def on_upnp_service_discovered(
         self, search_target: str, discovery_info: CaseInsensitiveDict
     ) -> None:
@@ -308,6 +343,13 @@ class Provider:
         """Return a (default) instance name postfix for this provider instance."""
         return None
 
+    def get_browse_root_item(self) -> BrowseFolder | MediaItemType:
+        """Return this source's entry in the main Browse list."""
+        path = f"{self.instance_id}://"
+        return BrowseFolder(
+            item_id="root", provider=self.domain, path=path, uri=path, name=self.name
+        )
+
     @property
     @final
     def stage(self) -> ProviderStage:
@@ -336,6 +378,12 @@ class Provider:
             "supported_artist_types": [
                 x.value for x in getattr(self, "supported_artist_types", ())
             ],
+            # user id of the owner, None for anything but a music source with an owner
+            "owner": (
+                source_owner(self.mass, self.instance_id)
+                if self.type == ProviderType.MUSIC
+                else None
+            ),
             "lookup_key": self.instance_id,  # include for backwards compatibility
         }
 

@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import fcntl
 import logging
+import os
 import shutil
+import sys
 import threading
 import uuid
 import weakref
@@ -39,6 +42,11 @@ LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.helpers.pulse_capture")
 CAPTURE_SAMPLE_FORMAT: Final[str] = "s32le"
 CAPTURE_SAMPLE_RATE: Final[int] = 44100
 CAPTURE_CHANNELS: Final[int] = 2
+
+# What a sink's FIFO holds counts towards how far the client must deliver ahead of the
+# reader. Linux sizes a pipe in memory pages, so unless it is set, a host with 16 KB pages
+# (e.g. a Raspberry Pi 5) holds four times as much as one with 4 KB pages.
+_FIFO_CAPACITY: Final[int] = 65536
 
 PA_VOLUME_NORM: Final = 65536  # 100% (0 dB) on PA's raw volume scale
 PA_CHANNELS_MAX: Final = 32
@@ -423,6 +431,8 @@ class PipeSink:
             raise RuntimeError(f"Failed to load module-pipe-sink for {sink_name}")
         if server.generation != generation:
             raise RuntimeError(f"capture daemon restarted while creating sink {sink_name}")
+        # now, as a pipe can't shrink below what it holds: a sink without a client writes nothing
+        _set_fifo_capacity(fifo_path)
         return cls(server, sink_name, fifo_path, module_index, generation)
 
     @property
@@ -458,6 +468,17 @@ class PipeSink:
     async def resume(self) -> None:
         """Resume a suspended sink."""
         await self._set_suspended(False)
+
+    async def discard_unread_audio(self) -> int:
+        """
+        Throw away the audio waiting unread in the FIFO.
+
+        Call it only while nothing reads the FIFO, e.g. just before a new reader opens it:
+        it takes the audio a reader would get.
+
+        :return: The number of bytes thrown away.
+        """
+        return await asyncio.to_thread(_drain_fifo, self._fifo_path)
 
     async def unload(self) -> None:
         """
@@ -820,3 +841,34 @@ def _get_full_lib() -> ctypes.CDLL:
     if _full_lib is None:
         _full_lib = _load_full_lib()
     return _full_lib
+
+
+def _set_fifo_capacity(fifo_path: Path) -> None:
+    """Make a new sink's FIFO hold the same amount of audio on every host."""
+    if sys.platform != "linux":
+        return
+    try:
+        fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, _FIFO_CAPACITY)
+        finally:
+            os.close(fd)
+    except OSError as err:
+        LOGGER.warning("Could not set the capacity of capture FIFO %s: %s", fifo_path.name, err)
+
+
+def _drain_fifo(fifo_path: Path) -> int:
+    """Read and drop whatever a FIFO holds right now, without waiting for more."""
+    try:
+        fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return 0
+    drained = 0
+    try:
+        while chunk := os.read(fd, 65536):
+            drained += len(chunk)
+    except BlockingIOError:
+        pass
+    finally:
+        os.close(fd)
+    return drained

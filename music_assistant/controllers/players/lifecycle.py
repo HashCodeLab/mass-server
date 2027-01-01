@@ -35,12 +35,11 @@ from music_assistant_models.errors import (
 from music_assistant.constants import (
     ATTR_FAKE_POWER,
     CONF_CACHED_ARP_MAC,
-    CONF_PLAYER_DSP,
-    CONF_PLAYER_QUEUES,
     CONF_PLAYERS,
     CONF_REPORTED_MAC,
     CONF_SESSION_ONLY,
 )
+from music_assistant.controllers.webserver.helpers.auth_middleware import system_auth_context
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.util import enrich_device_mac_address, is_valid_mac_address
 from music_assistant.models.player import Player
@@ -104,9 +103,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         if self._teardown_in_progress(protocol):
             return
         protocol_id = protocol.protocol_id
+        token = self._registration_tokens.setdefault(protocol_id, object())
         # the lock ensures a replacement is never swapped in while an attach of the
         # same protocol is still setting it up
         async with self._register_lock:
+            if self._registration_tokens.get(protocol_id) is not token:
+                # an unregister of the protocol called it off while it waited for the lock
+                return
             # a teardown may have started while this waited for the lock
             if self._teardown_in_progress(protocol):
                 return
@@ -136,13 +139,20 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         """
         # an attach that is still setting this protocol up stops at its next step
         self._attaching.pop(protocol_id, None)
+        # and a registration of it that waits for the register lock does not start one
+        self._registration_tokens.pop(protocol_id, None)
         if (protocol := self._protocols.get(protocol_id)) is None:
             return
         if (
             (player := protocol.player) is not None
             and player.session_only
             and player.attached_protocols.keys() == {protocol_id}
-            and (queue := self.mass.player_queues.get(player.player_id)) is not None
+            and (
+                queue := self.mass.player_queues.get(
+                    self.mass.player_queues.queue_id_for(player.player_id)
+                )
+            )
+            is not None
             and queue.items
         ):
             # a player that was played on is kept like one the user changed, before its
@@ -471,6 +481,12 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             await self._attach_in_changed_roles(player)
             if self._attach_aborted(protocol, attach):
                 return
+            # one that rides on another leaves its place before this protocol is added, so
+            # the player never has two protocols of one domain
+            await self._hold_derived_protocols_without_place(player)
+            if self._attach_aborted(protocol, attach):
+                self._discard_incomplete_attach(attach)
+                return
         self._unattached.pop(protocol_id, None)
         self._release_held_protocol(protocol)
         # The protocol is bound before it is fully ready (config not loaded), so it can
@@ -481,11 +497,13 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         player.add_protocol(protocol, role)
         protocol.set_player(player)
         protocol.set_config(await self._get_protocol_config(protocol))
-        # call hooks after the protocol is bound and its config is set
-        if not self._attach_aborted(protocol, attach):
-            await protocol.on_config_updated()
-        if not self._attach_aborted(protocol, attach):
-            await protocol.on_attach(player)
+        # call hooks after the protocol is bound and its config is set, as the server: what a
+        # provider starts in them outlives the call that attaches the protocol
+        with system_auth_context():
+            if not self._attach_aborted(protocol, attach):
+                await protocol.on_config_updated()
+            if not self._attach_aborted(protocol, attach):
+                await protocol.on_attach(player)
         if self._attach_aborted(protocol, attach):
             # a hook may have finished after the detach that stopped this attach, which
             # also left a player nobody saw yet to it
@@ -590,6 +608,8 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
 
         :param attach: The state of the attach.
         """
+        # a protocol that made room for this one may get its place back
+        self._schedule_held_protocols()
         if (protocol_id := attach.new_protocol_record) and (
             record := self.mass.config.get_protocol_record(protocol_id)
         ):
@@ -654,23 +674,20 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             return True
         return bool(self.mass.config.get(f"{CONF_PLAYERS}/{player_id}/enabled", True))
 
-    async def _hold_derived_protocols_without_place(self, protocol_id: str) -> None:
+    async def _hold_derived_protocols_without_place(self, player: Player) -> None:
         """
-        Hold again the derived protocols that took the place of a protocol switched on again.
+        Hold again the attached derived protocols of a player that lost their place.
 
-        A protocol that is away keeps the place of its domain for when it returns, once the
-        user switches it on again.
+        That place goes to another protocol of their domain that belongs to the player and is
+        switched on, also while that one is away or still attaching.
 
-        :param protocol_id: Id of the protocol the user switched on again.
+        :param player: The player.
         """
-        player_id = self.get_player_id_of_protocol(protocol_id)
-        if not player_id or (player := self._players.get(player_id)) is None:
-            return
         derived = [
             protocol
             for protocol in player.attached_protocols.values()
             if protocol.underlying_protocol_id
-            and self._has_other_protocol_of_domain(protocol, player_id, include_away=True)
+            and self._has_other_protocol_of_domain(protocol, player.player_id, include_away=True)
         ]
         for protocol in derived:
             self._attaching.pop(protocol.protocol_id, None)
@@ -740,7 +757,9 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
                 # the audio of the player went with this protocol: let the plugin owning
                 # a live source release its session, and the queue go idle
                 await self._release_audio_source(player.player_id)
-                self.mass.player_queues.on_player_detached(player.player_id)
+                self.mass.player_queues.on_player_detached(
+                    player.player_id, provider_unloading=protocol.provider.unloading
+                )
         protocol.set_player(None)
         await self._run_on_detach(protocol)
         return player
@@ -810,6 +829,8 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         if self._players.get(player_id) is not player:
             # removed while the awaits above ran
             return
+        # the first state of the player is calculated with the id of its queue
+        self.mass.player_queues.ensure_queue_id(player_id)
         player.set_config(config)
         player.update_state(signal_event=False)
         # now we're ready to signal the player is added
@@ -837,7 +858,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
             await self._unregister_player(player)
             self.mass.player_queues.on_player_remove(player_id, permanent=True)
         else:
-            self.mass.player_queues.purge_saved_queue(player_id)
+            self.mass.player_queues.purge_saved_queue_of_player(player_id)
         # a live player nobody was told about yet goes unannounced
         if (player is None or player.initialized.is_set()) and not self.mass.closing:
             self.mass.signal_event(EventType.PLAYER_REMOVED, player_id)
@@ -860,6 +881,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         self._clear_sleep_timer(player)
         self._drop_power_state(player)
         self.mass.cancel_timer(f"player_update_state_{player_id}")
+        self.mass.cancel_timer(f"player_grouping_update_{player_id}")
         # once the player is gone its id can be a legacy id of another player, whose queue
         # this update must not reach
         self.mass.cancel_timer(f"queue_on_player_update_{player_id}")
@@ -955,8 +977,8 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         """
         Permanently delete everything stored about a player.
 
-        That is its own config and those of its protocols and its DSP and queue settings,
-        so a device that returns starts out fresh. Any group that lists
+        That is its own config and those of its protocols, its DSP and queue settings and its
+        room correction profiles, so a device that returns starts out fresh. Any group that lists
         the player as a member loses the member, and so do the user access filters.
 
         :param player_id: Id of the player to delete the configuration of.
@@ -965,12 +987,10 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         self._update_group_memberships(player_id)
         for protocol_id in protocol_ids:
             self.mass.config.remove_protocol_record(protocol_id)
-        for key in (
-            f"{CONF_PLAYERS}/{player_id}",
-            f"{CONF_PLAYER_DSP}/{player_id}",
-            f"{CONF_PLAYER_QUEUES}/{player_id}",
-        ):
-            self.mass.config.remove(key)
+        self.mass.config.remove(f"{CONF_PLAYERS}/{player_id}")
+        self.mass.config.remove_player_dsp_config(player_id)
+        self.mass.player_queues.forget_queue_config(player_id)
+        self.mass.room_correction.remove_player_profiles(player_id)
         self._build_legacy_id_index()
         # a user access filter is an allow-list of player ids, so it must not be left
         # pointing at a player whose config was just wiped
@@ -1060,7 +1080,7 @@ class PlayerLifecycleMixin(_PlayerControllerBase):
         :param player: The player that is removed.
         """
         try:
-            if self._resolve_playback_owner(player) is player:
+            if self.get_playback_owner(player) is player:
                 if player.available_for_playback and player.playback_state != PlaybackState.IDLE:
                     await self._handle_cmd_stop(player.player_id)
                 return

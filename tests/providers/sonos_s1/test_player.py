@@ -15,9 +15,10 @@ from music_assistant_models.errors import PlayerCommandFailed
 from soco.core import SoCo
 from soco.exceptions import SoCoException
 
-from music_assistant.constants import PlaybackQuality
+from music_assistant.constants import MAIN_ZONE, PlaybackQuality
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.player import PlayerMedia
+from music_assistant.models.player_protocol import PlaybackQuirk
 from music_assistant.providers.sonos_s1 import player as player_module
 from music_assistant.providers.sonos_s1.constants import (
     AVAILABILITY_TIMEOUT,
@@ -31,7 +32,7 @@ from music_assistant.providers.sonos_s1.helpers import SonosUpdateError
 from music_assistant.providers.sonos_s1.player import SonosPlayer
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
 STREAM_URL = "http://192.168.1.2:8097/single/sessionabc/queue1/item1/player1.flac"
 OTHER_SPEAKER = "RINCON_000E58BBBBBB01400"
@@ -57,6 +58,19 @@ def sonos_player() -> SonosPlayer:
     provider = MagicMock()
     provider.mass.streams.resolve_stream_url = AsyncMock(return_value=STREAM_URL)
     return SonosPlayer(provider=provider, soco=_make_soco(), fixed_volume=False)
+
+
+@pytest.fixture
+def advance_time(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Hold the time of day still, and return a function that moves it on by some seconds."""
+    now = time.time()
+
+    def _advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(time, "time", lambda: now)
+    return _advance
 
 
 @pytest.fixture
@@ -223,6 +237,34 @@ def test_a_speaker_defaults_to_lossless_uncompressed(sonos_player: SonosPlayer) 
     assert sonos_player.default_playback_quality is PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
 
+def test_a_speaker_fetches_files(sonos_player: SonosPlayer) -> None:
+    """A speaker is built around files, so it gets a track as a file where that is possible."""
+    assert PlaybackQuirk.FETCHES_FILES in sonos_player.declared_playback_quirks
+
+
+def test_a_speaker_gets_complete_files(sonos_player: SonosPlayer) -> None:
+    """A file that ends short of the length it declared is filled up with silence for a speaker."""
+    assert PlaybackQuirk.REQUIRES_COMPLETE_FILES in sonos_player.declared_playback_quirks
+
+
+@pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])
+async def test_the_metadata_of_a_track_tells_whether_its_stream_answers_parts(
+    sonos_player: SonosPlayer, served_as_file: bool, flag: str
+) -> None:
+    """A speaker gets the byte seek flag for a track it can fetch as a file, and only then."""
+    serves_as_file = cast("MagicMock", sonos_player.provider.mass.streams.stream_url_serves_as_file)
+    serves_as_file.return_value = served_as_file
+
+    await sonos_player.play_media(_make_media())
+    await sonos_player.enqueue_next_media(_make_media())
+
+    played = sonos_player.soco.play_uri.call_args.kwargs["meta"]
+    enqueued = dict(sonos_player.soco.avTransport.SetNextAVTransportURI.call_args.args[0])
+    for didl in (played, enqueued["NextURIMetaData"]):
+        assert f"DLNA.ORG_OP={flag};" in didl
+    serves_as_file.assert_called_with(STREAM_URL)
+
+
 def test_pause_is_advertised_as_a_supported_feature(sonos_player: SonosPlayer) -> None:
     """Without the feature the player controller converts every pause into a stop."""
     assert PlayerFeature.PAUSE in sonos_player.supported_features
@@ -359,6 +401,68 @@ async def test_avtransport_event_queries_the_speaker_off_the_event_loop(
     assert sonos_player._attr_playback_state == PlaybackState.PLAYING
     assert len(query_threads) == 1
     assert query_threads[0] != threading.get_ident()
+
+
+@pytest.mark.parametrize("scheme", ["", "http://"], ids=["swapped", "added"])
+def test_a_stream_started_as_radio_reports_the_url_it_was_started_with(
+    sonos_player: SonosPlayer, scheme: str
+) -> None:
+    """The queue can follow a radio stream, which the speaker reports as x-rincon-mp3radio."""
+    stream_url = "http://192.168.1.2:8097/single/sessionabc/queue1/item1/player1.mp3"
+    reported_url = stream_url.replace("http://", f"x-rincon-mp3radio://{scheme}", 1)
+    _set_track_info(sonos_player, reported_url, "0:00:42")
+
+    sonos_player._set_basic_track_info()
+
+    assert sonos_player._attr_current_media is not None
+    assert sonos_player._attr_current_media.uri == stream_url
+
+
+def _read_position(sonos_player: SonosPlayer, stream_url: str, position: str) -> float | None:
+    """Read the state while the speaker plays a stream as radio, and return the position."""
+    _set_transport_state(sonos_player, "PLAYING")
+    _set_track_info(sonos_player, stream_url.replace("http", "x-rincon-mp3radio", 1), position)
+    with patch.object(sonos_player, "update_player"):
+        sonos_player.poll_media()
+    return sonos_player._attr_elapsed_time
+
+
+@pytest.mark.parametrize(("media", "path", "query"), ENDLESS_STREAMS)
+async def test_the_position_runs_on_when_the_speaker_counts_anew_at_a_new_title(
+    sonos_player: SonosPlayer,
+    advance_time: Callable[[float], None],
+    media: PlayerMedia,
+    path: str,
+    query: str,
+) -> None:
+    """The speaker starts its count at 0 again at every title in a stream it plays as radio."""
+    stream_url = f"{BASE_URL}{path}.mp3{query}"
+    await _play(sonos_player, media, stream_url)
+
+    assert _read_position(sonos_player, stream_url, "0:00:05") == 5
+    advance_time(30)
+    # nothing changes while the position runs on as expected
+    assert _read_position(sonos_player, stream_url, "0:00:00") == 5
+    advance_time(10)
+    _read_position(sonos_player, stream_url, "0:00:10")
+
+    assert sonos_player.corrected_elapsed_time == pytest.approx(45)
+
+    # a new load starts at 0 again
+    await _play(sonos_player, media, stream_url)
+    assert _read_position(sonos_player, stream_url, "0:00:02") == 2
+
+
+async def test_the_position_of_a_stream_of_another_app_is_taken_as_reported(
+    sonos_player: SonosPlayer, advance_time: Callable[[float], None]
+) -> None:
+    """A radio station started in the Sonos app has a position of its own."""
+    stream_url = f"{BASE_URL}/single/sessionabc/queue1/item1/player1.mp3"
+    await _play(sonos_player, RADIO, stream_url)
+    assert _read_position(sonos_player, stream_url, "0:01:00") == 60
+    advance_time(30)
+
+    assert _read_position(sonos_player, "http://radio.example/stream.mp3", "0:00:04") == 4
 
 
 def test_line_in_is_reported_as_the_active_source(sonos_player: SonosPlayer) -> None:
@@ -552,6 +656,28 @@ async def test_repeated_commands_collapse_to_one_pending_poll(
 
     assert _pending_polls(timer_mass) == [_poll_id(player)]
     assert first_handle.cancelled()
+
+
+async def test_a_seek_on_the_speaker_reads_the_new_position_back(
+    timer_mass: MusicAssistant,
+) -> None:
+    """A speaker that asks for its file again after a seek of its own reports where it is."""
+    player = _make_player(timer_mass, "RINCON_000E58AAAAAA01400", "Kitchen")
+    player.soco.group.coordinator.uid = player.protocol_id
+    player.soco.group.members = [player.soco.group.coordinator]
+    _set_transport_state(player, "PLAYING")
+    _set_track_info(player, STREAM_URL, "0:00:26")
+    await player.poll()
+    assert player.elapsed_time == 26
+
+    player.on_file_requested_again()
+    assert _pending_polls(timer_mass) == [_poll_id(player)]
+    poll_due_in = timer_mass._tracked_timers[_poll_id(player)].when() - timer_mass.loop.time()
+    assert poll_due_in < player.poll_interval
+    _set_track_info(player, STREAM_URL, "0:01:00")
+    await player.poll()
+
+    assert player.elapsed_time == 60
 
 
 async def test_each_speaker_keeps_its_own_pending_poll(timer_mass: MusicAssistant) -> None:
@@ -881,6 +1007,7 @@ async def test_update_ip_talks_to_the_rediscovered_speaker(sonos_player: SonosPl
     assert sonos_player.soco is new_soco
     setup.assert_awaited_once()
     assert sonos_player.device_info.identifiers[IdentifierType.IP_ADDRESS] == "127.0.0.2"
+    assert sonos_player.device_info.identifiers[IdentifierType.ZONE] == MAIN_ZONE
 
 
 async def test_update_ip_probes_the_speaker_off_the_event_loop(sonos_player: SonosPlayer) -> None:

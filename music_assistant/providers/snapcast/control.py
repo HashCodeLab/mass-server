@@ -20,6 +20,7 @@ from typing import Any
 
 import shortuuid
 
+from music_assistant.constants import ATTR_SHOWN_AS, MASS_LOGO_ONLINE
 from music_assistant.helpers.util import format_ip_for_url
 
 LOOP_STATUS_MAP = {
@@ -110,15 +111,15 @@ class MusicAssistantControl:
             params = request["params"].get("params", {})
             logger.debug("Control command: %s, params: %s", command, params)
             if command == "next":
-                self.send_request("player_queues/next", queue_id=queue_id)
+                self.send_request("players/cmd/next", player_id=queue_id)
             elif command == "previous":
-                self.send_request("player_queues/previous", queue_id=queue_id)
+                self.send_request("players/cmd/previous", player_id=queue_id)
             elif command == "play":
-                self.send_request("player_queues/play", queue_id=queue_id)
+                self.send_request("players/cmd/play", player_id=queue_id)
             elif command == "pause":
-                self.send_request("player_queues/pause", queue_id=queue_id)
+                self.send_request("players/cmd/pause", player_id=queue_id)
             elif command == "playPause":
-                self.send_request("player_queues/play_pause", queue_id=queue_id)
+                self.send_request("players/cmd/play_pause", player_id=queue_id)
             elif command == "stop":
                 self.send_request("player_queues/stop", queue_id=queue_id)
             elif command == "setPosition":
@@ -183,6 +184,30 @@ class MusicAssistantControl:
     def send_snapcast_stream_ready_notification(self) -> None:
         """Send stream ready notification to Snapcast."""
         send({"jsonrpc": "2.0", "method": "Plugin.Stream.Ready"})
+
+    def send_request(
+        self, command: str, callback: MessageCallback | None = None, **args: str | float | bool
+    ) -> None:
+        """Send request to Music Assistant via Unix socket."""
+        if not self._socket:
+            logger.warning("Cannot send request - socket not connected")
+            return
+
+        msg_id = shortuuid.random(10)
+        command_msg = {
+            "message_id": msg_id,
+            "command": command,
+            "args": args,
+        }
+        logger.debug("send_request: %s", command_msg)
+        if callback:
+            self._request_callbacks[msg_id] = callback
+        try:
+            data = json.dumps(command_msg) + "\n"
+            self._socket.sendall(data.encode())
+        except OSError as e:
+            logger.error("Failed to send request: %s", e)
+            self._request_callbacks.pop(msg_id, None)
 
     def _socket_loop(self) -> None:
         logger.info("Started socket loop")
@@ -280,7 +305,7 @@ class MusicAssistantControl:
         }
         image_url: str | None = None
         if current_queue_item and (media_item := current_queue_item.get("media_item")):
-            if proxy_id := current_queue_item.get("image", {}).get("proxy_id"):
+            if proxy_id := (current_queue_item.get("image") or {}).get("proxy_id"):
                 image_url = (
                     # we prefer the streamserver for the imageproxy because it is enabled by default
                     # where the api server is by default protected
@@ -307,32 +332,17 @@ class MusicAssistantControl:
                 "trackId": current_queue_item["queue_item_id"],
                 "artUrl": image_url,
             }
+        if current_queue_item and (
+            shown_as := current_queue_item.get("extra_attributes", {}).get(ATTR_SHOWN_AS)
+        ):
+            metadata = properties["metadata"]
+            properties["metadata"] = {
+                **{key: metadata[key] for key in ("trackId", "duration") if key in metadata},
+                "title": shown_as,
+                "artUrl": MASS_LOGO_ONLINE,
+            }
 
         return properties
-
-    def send_request(
-        self, command: str, callback: MessageCallback | None = None, **args: str | float | bool
-    ) -> None:
-        """Send request to Music Assistant via Unix socket."""
-        if not self._socket:
-            logger.warning("Cannot send request - socket not connected")
-            return
-
-        msg_id = shortuuid.random(10)
-        command_msg = {
-            "message_id": msg_id,
-            "command": command,
-            "args": args,
-        }
-        logger.debug("send_request: %s", command_msg)
-        if callback:
-            self._request_callbacks[msg_id] = callback
-        try:
-            data = json.dumps(command_msg) + "\n"
-            self._socket.sendall(data.encode())
-        except OSError as e:
-            logger.error("Failed to send request: %s", e)
-            self._request_callbacks.pop(msg_id, None)
 
 
 if __name__ == "__main__":

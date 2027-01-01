@@ -32,7 +32,8 @@ IMPORTANT NOTE:
 We strongly recommend developing on either macOS or Linux and start your development
 environment by running the setup.sh script in the scripts folder of the repository.
 This will create a virtual environment and install all dependencies needed for development.
-See also our general DEVELOPMENT.md guide in the repository for more information.
+See also our guide for more information:
+https://contributors.music-assistant.io/providers/other-providers/#audio-analysis-providers
 """
 
 from __future__ import annotations
@@ -80,6 +81,10 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
     - media_types declares the media types the provider is offered. This template does
       not set it, so it keeps the default: tracks only. The comment below
       analysis_version explains it.
+    - A provider that works on mono audio sets takes_analysis_audio = True. It then gets mono
+      32-bit float PCM at the sample rate of the stream, halved until it is no higher than
+      48 kHz, and needs no decoding or downmix of its own. _start_analysis is handed that
+      format. This template does not set it, so it gets the PCM of the stream.
     - If you have other conditions that determine whether to skip an analysis,
       implement them in _start_analysis and return False to reject the session.
     - Return AudioAnalysisData from _finalize; the base class persists it.
@@ -129,6 +134,54 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
         """
         self.logger.debug("Demo Audio Analysis Provider loaded in Music Assistant")
 
+    async def process_pcm_chunk(
+        self,
+        session_id: str,
+        pcm_chunk: bytes,
+    ) -> None:
+        """
+        Process a PCM audio chunk.
+
+        Called for each 1-second chunk of raw PCM audio during streaming.
+        A real provider would feed this data into its analysis algorithm
+        (e.g. beat tracker, key detector, loudness analyzer).
+
+        The audio format is available via self._sessions[session_id].audio_format.
+
+        :param session_id: The analysis session ID.
+        :param pcm_chunk: Raw PCM audio data (1 second of audio).
+        """
+        self.logger.debug(
+            "Processing chunk for session %s (%d bytes)",
+            session_id,
+            len(pcm_chunk),
+        )
+
+    async def cancel(self, session_id: str) -> None:
+        """
+        Cancel an in-progress analysis session.
+
+        Called when the stream is interrupted (e.g. user skips the track,
+        buffer is cleared). A real provider should discard any partial state
+        for this session. The base class removes the session from self._sessions.
+
+        :param session_id: The analysis session ID.
+        """
+        self.logger.debug("Cancelling analysis session %s", session_id)
+        await super().cancel(session_id)
+
+    async def unload(self, is_removed: bool = False) -> None:
+        """
+        Handle unload/removal of the provider.
+
+        Called when the provider is being unloaded or removed. The base class
+        cancels all active sessions automatically.
+
+        :param is_removed: Whether the provider is being permanently removed.
+        """
+        self.logger.debug("Unloading Demo Audio Analysis Provider (removed=%s)", is_removed)
+        await super().unload(is_removed)
+
     async def _start_analysis(
         self,
         session_id: str,
@@ -155,29 +208,6 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
         )
         return True
 
-    async def process_pcm_chunk(
-        self,
-        session_id: str,
-        pcm_chunk: bytes,
-    ) -> None:
-        """
-        Process a PCM audio chunk.
-
-        Called for each 1-second chunk of raw PCM audio during streaming.
-        A real provider would feed this data into its analysis algorithm
-        (e.g. beat tracker, key detector, loudness analyzer).
-
-        The audio format is available via self._sessions[session_id].audio_format.
-
-        :param session_id: The analysis session ID.
-        :param pcm_chunk: Raw PCM audio data (1 second of audio).
-        """
-        self.logger.debug(
-            "Processing chunk for session %s (%d bytes)",
-            session_id,
-            len(pcm_chunk),
-        )
-
     async def _finalize(self, session_id: str) -> None:
         """
         Finalize analysis and return the result.
@@ -200,28 +230,3 @@ class DemoAudioAnalysisProvider(AudioAnalysisProvider):
         :param session_id: The analysis session ID.
         """
         self.logger.debug("Finalizing analysis session %s", session_id)
-
-    async def cancel(self, session_id: str) -> None:
-        """
-        Cancel an in-progress analysis session.
-
-        Called when the stream is interrupted (e.g. user skips the track,
-        buffer is cleared). A real provider should discard any partial state
-        for this session. The base class removes the session from self._sessions.
-
-        :param session_id: The analysis session ID.
-        """
-        self.logger.debug("Cancelling analysis session %s", session_id)
-        await super().cancel(session_id)
-
-    async def unload(self, is_removed: bool = False) -> None:
-        """
-        Handle unload/removal of the provider.
-
-        Called when the provider is being unloaded or removed. The base class
-        cancels all active sessions automatically.
-
-        :param is_removed: Whether the provider is being permanently removed.
-        """
-        self.logger.debug("Unloading Demo Audio Analysis Provider (removed=%s)", is_removed)
-        await super().unload(is_removed)

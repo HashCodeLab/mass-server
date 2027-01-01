@@ -190,17 +190,19 @@ async def test_get_401_refreshes_token_and_retries(
 
 
 async def test_get_404_error(api_client: TidalAPIClient, provider_mock: Mock) -> None:
-    """Test GET request with 404 error."""
+    """Test GET request with 404 error, named by its endpoint rather than the answer's URL."""
     response = AsyncMock(spec=ClientResponse)
     response.status = 404
-    response.url = "http://test/endpoint"
+    # the address of the provider proxy, when the proxy relayed the answer
+    response.url = "http://proxy.example/v1/tidal/v2/albums/1?countryCode=US"
 
     request_ctx = AsyncMock()
     request_ctx.__aenter__.return_value = response
     provider_mock.mass.http_session.request = MagicMock(return_value=request_ctx)
 
-    with pytest.raises(MediaNotFoundError):
-        await api_client.get("test/endpoint")
+    with pytest.raises(MediaNotFoundError) as err:
+        await api_client.get_jsonapi("albums/1")
+    assert str(err.value) == "Item not found: albums/1"
 
 
 async def test_get_429_error(api_client: TidalAPIClient, provider_mock: Mock) -> None:
@@ -215,6 +217,26 @@ async def test_get_429_error(api_client: TidalAPIClient, provider_mock: Mock) ->
 
     with pytest.raises(RetriesExhausted):
         await api_client.get("test/endpoint")
+
+
+@pytest.mark.parametrize("retry_api_error", [True, False], ids=["retried", "not retried"])
+async def test_get_api_error(
+    api_client: TidalAPIClient, provider_mock: Mock, retry_api_error: bool
+) -> None:
+    """An error answer of the API is retried, unless the caller asked not to."""
+    response = AsyncMock(spec=ClientResponse)
+    response.status = 500
+    response.text.return_value = "Unexpected error occurred."
+    request_ctx = AsyncMock()
+    request_ctx.__aenter__.return_value = response
+    provider_mock.mass.http_session.request = MagicMock(return_value=request_ctx)
+
+    with pytest.raises(RetriesExhausted):
+        await api_client.get("test/endpoint", retry_api_error=retry_api_error)
+
+    requests = api_client.throttler.retry_attempts if retry_api_error else 1
+    assert provider_mock.mass.http_session.request.call_count == requests
+    assert "retry_api_error" not in provider_mock.mass.http_session.request.call_args.kwargs
 
 
 async def test_write_jsonapi(api_client: TidalAPIClient, provider_mock: Mock) -> None:

@@ -7,11 +7,13 @@ radio/podcast stream details, and listen logging callbacks.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
 from asyncio import IncompleteReadError
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from datetime import datetime
 from math import ceil
 from typing import TYPE_CHECKING, NoReturn
@@ -42,6 +44,8 @@ from .constants import (
     CONF_SYNC_QUEUE,
     DECRYPT_KEY_ERROR,
     DECRYPT_KEY_LENGTH,
+    DOWNLOAD_READ_TIMEOUT,
+    DOWNLOAD_RESUME_DELAYS,
     LISTEN_CONTEXT_TYPES,
     QUEUE_SYNC_CONFIGURATION,
     QUEUE_SYNC_REPEAT_MODES,
@@ -148,6 +152,27 @@ class DeezerStreamingManager:
         if media_type == MediaType.AUDIOBOOK:
             return await self._get_audiobook_stream_details(item_id)
         return await self._get_track_stream_details(item_id)
+
+    # -- Audio stream (Blowfish decryption) --
+
+    async def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: int = 0
+    ) -> AsyncGenerator[bytes]:
+        """Return the audio stream for the provider item."""
+        if streamdetails.media_type == MediaType.AUDIOBOOK and isinstance(streamdetails.data, dict):
+            async for chunk in self._stream_audiobook_chapters(streamdetails, seek_position):
+                yield chunk
+            return
+        async for chunk in self._stream_encrypted_track(streamdetails, seek_position):
+            yield chunk
+
+    async def on_streamed(self, streamdetails: StreamDetails) -> None:
+        """Handle callback when an item completed streaming."""
+        if not isinstance(streamdetails.data, dict) or "start_ts" not in streamdetails.data:
+            return
+        await self.provider.gw_client.log_listen(last_track=streamdetails)
+
+    # -- Stream details --
 
     async def _get_track_stream_details(self, item_id: str) -> StreamDetails:
         """Return stream details for a regular Deezer track."""
@@ -334,17 +359,6 @@ class DeezerStreamingManager:
 
     # -- Audio stream (Blowfish decryption) --
 
-    async def get_audio_stream(
-        self, streamdetails: StreamDetails, seek_position: int = 0
-    ) -> AsyncGenerator[bytes]:
-        """Return the audio stream for the provider item."""
-        if streamdetails.media_type == MediaType.AUDIOBOOK and isinstance(streamdetails.data, dict):
-            async for chunk in self._stream_audiobook_chapters(streamdetails, seek_position):
-                yield chunk
-            return
-        async for chunk in self._stream_encrypted_track(streamdetails, seek_position):
-            yield chunk
-
     async def _stream_audiobook_chapters(
         self, streamdetails: StreamDetails, seek_position: int = 0
     ) -> AsyncGenerator[bytes]:
@@ -428,8 +442,6 @@ class DeezerStreamingManager:
         """Stream and decrypt a single encrypted Deezer track."""
         blowfish_key = self._get_blowfish_key(streamdetails.data["track_id"])
         chunk_index = 0
-        timeout = ClientTimeout(total=None, connect=30, sock_read=600)
-        headers: dict[str, str] = {}
 
         # Seek by skipping chunks (Range header causes malformed audio)
         if seek_position and streamdetails.size and streamdetails.duration:
@@ -439,14 +451,8 @@ class DeezerStreamingManager:
             skip_chunks = 0
 
         buffer = bytearray()
-        async with self.mass.http_session.get(
-            streamdetails.data["url"], headers=headers, timeout=timeout
-        ) as resp:
-            if resp.status != 200:
-                raise MediaNotFoundError(
-                    f"Failed to stream track {streamdetails.item_id}: HTTP {resp.status}"
-                )
-            async for chunk in resp.content.iter_chunked(2048):
+        async with aclosing(self._download_track(streamdetails)) as download:
+            async for chunk in download:
                 buffer += chunk
                 if len(buffer) >= 2048:
                     if chunk_index >= skip_chunks or chunk_index == 0:
@@ -459,11 +465,39 @@ class DeezerStreamingManager:
                     del buffer[:2048]
         yield bytes(buffer)
 
-    async def on_streamed(self, streamdetails: StreamDetails) -> None:
-        """Handle callback when an item completed streaming."""
-        if not isinstance(streamdetails.data, dict) or "start_ts" not in streamdetails.data:
-            return
-        await self.provider.gw_client.log_listen(last_track=streamdetails)
+    async def _download_track(self, streamdetails: StreamDetails) -> AsyncGenerator[bytes]:
+        """Yield the encrypted bytes of a track, resuming the download when it is dropped."""
+        timeout = ClientTimeout(total=None, connect=30, sock_read=DOWNLOAD_READ_TIMEOUT)
+        received = 0
+        drops = 0
+        while True:
+            resumed_at = received
+            headers = {"Range": f"bytes={received}-"} if received else {}
+            try:
+                async with self.mass.http_session.get(
+                    streamdetails.data["url"], headers=headers, timeout=timeout
+                ) as resp:
+                    # a 200 to a resume would play the track from its start again
+                    if resp.status != (206 if received else 200):
+                        raise MediaNotFoundError(
+                            f"Failed to stream track {streamdetails.item_id}: HTTP {resp.status}"
+                        )
+                    async for chunk in resp.content.iter_chunked(2048):
+                        received += len(chunk)
+                        yield chunk
+                return
+            except (ClientError, TimeoutError) as err:
+                # only drops in a row that brought no new audio count as failed resumes
+                drops = 1 if received > resumed_at else drops + 1
+                if not received or drops > len(DOWNLOAD_RESUME_DELAYS):
+                    raise
+                self.logger.debug(
+                    "Download of track %s dropped after %s bytes, resuming: %s",
+                    streamdetails.item_id,
+                    received,
+                    type(err).__name__,
+                )
+            await asyncio.sleep(DOWNLOAD_RESUME_DELAYS[drops - 1])
 
     def _start_listen(self, streamdetails: StreamDetails) -> None:
         """Record when the given track or chapter started playing and report it to Deezer."""

@@ -7,14 +7,19 @@ import base64
 import json
 import logging
 import os
-import time
 from contextlib import suppress
 from dataclasses import replace
 from ipaddress import IPv4Address, IPv6Address, ip_address
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 from music_assistant_models.config_entries import ConfigEntry
-from music_assistant_models.enums import ConfigEntryType, PlaybackState, PlayerType
+from music_assistant_models.enums import (
+    ConfigEntryType,
+    EventType,
+    PlaybackState,
+    PlayerType,
+    RepeatMode,
+)
 from music_assistant_models.errors import MediaNotFoundError
 from zeroconf import NonUniqueNameException, ServiceStateChange
 from zeroconf.asyncio import AsyncServiceInfo
@@ -33,19 +38,17 @@ from music_assistant.helpers.config_entries import (
 )
 from music_assistant.helpers.datetime import utc
 from music_assistant.helpers.json import SerializableType
-from music_assistant.helpers.process import AsyncProcess
+from music_assistant.helpers.player import get_active_queue_or_source
 from music_assistant.helpers.util import (
     get_ip_addresses,
+    get_ip_addresses_from_zeroconf,
     get_ip_pton,
-    get_primary_ip_address_from_zeroconf,
     select_free_port,
 )
 from music_assistant.models.player_provider import PlayerProvider
 
 from .constants import (
     AIRPLAY_DISCOVERY_TYPE,
-    AIRPLAY_VOLUME_MUTE,
-    CLI_PROBLEM_MARKERS,
     COMPANION_DISCOVERY_TYPE,
     CONF_COMPAT_PINS_REVIEWED,
     CONF_PASSWORD_INVALID,
@@ -57,8 +60,6 @@ from .constants import (
     EXTERNAL_ARTWORK_PATH_PREFIX,
     FALLBACK_VOLUME,
     MRP_DISCOVERY_TYPE,
-    PTP_DAEMON_WARN_BURST,
-    PTP_DAEMON_WARN_WINDOW,
     RAOP_DISCOVERY_TYPE,
     STREAMING_MODE_AP2_COMPAT,
     STREAMING_MODE_AUTO,
@@ -68,19 +69,20 @@ from .constants import (
 from .control_player import AirPlayControlPlayer
 from .dashboard import AirPlayDashboards
 from .helpers import (
+    RemoteControls,
     SetKind,
     SetMembership,
-    cli_clock_args,
-    convert_airplay_volume,
-    get_cli_binary,
     get_model_info,
     get_protocol_id,
     is_airplay_record_of,
     is_apple_device,
+    is_apple_tv,
     parse_set_membership,
-    probe_audio_formats,
+    stored_volume_to_level,
+    supported_remote_commands,
 )
 from .player import AirPlayPlayer, GenericAirPlayPlayer
+from .ptp_daemon import PTP_DAEMON_READY_TIMEOUT, PtpDaemon
 from .sendspin_bridge import SendspinBridgeManager
 from .speaker import AirPlaySpeaker
 
@@ -88,17 +90,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.event import MassEvent
 
-# Marker the `cliairplay --ptp-daemon` process prints once it has bound the
-# privileged PTP ports (UDP 319/320) and opened its control channel. Until this
-# line is seen the daemon is spawned but not yet able to serve shared-clock
-# streams, so a group start before it would race the daemon's readiness.
-PTP_DAEMON_READY_MARKER: Final[str] = "[PTP] daemon up"
-# Bounded wait for the daemon to report readiness before a stream session
-# decides its timing source. Once ready the check returns immediately; only a
-# session that starts while the daemon is still coming up (or never binds) pays
-# any of this, and only up to the moment readiness is signalled.
-PTP_DAEMON_READY_TIMEOUT: Final[float] = 3.0
 # Grace period after broadcasting a goodbye for a stale DACP registration before
 # re-registering the (name-stable) service, letting the cache flush the old record.
 DACP_RECLAIM_DELAY: Final[float] = 1.0
@@ -110,27 +103,15 @@ ENV_PYATV_DEBUG: Final[str] = "MASS_PYATV_DEBUG"
 class AirPlayProvider(PlayerProvider):
     """Player provider for AirPlay based players."""
 
+    protocol_priority: ClassVar[int | None] = 10
     reload_on_streams_network_change = True
     _dacp_server: asyncio.Server
     _dacp_info: AsyncServiceInfo
     _bridge_manager: SendspinBridgeManager
     dashboards: AirPlayDashboards
-    _ptp_daemon: AsyncProcess | None = None
-    _ptp_daemon_stdout_task: asyncio.Task[None] | None = None
-    _ptp_daemon_started: float = 0.0
-    _ptp_daemon_restarted: bool = False
-    _ptp_daemon_stop_requested: bool = False
-    # Set once the running daemon reports it has bound 319/320 and opened its
-    # control channel; created/cleared per daemon start so a crash+restart
-    # re-gates readiness. None until the daemon is first started.
-    _ptp_daemon_ready: asyncio.Event | None = None
-    # Rate-limit state for daemon lines promoted to WARNING (see
-    # PTP_DAEMON_WARN_BURST).
-    _ptp_daemon_warn_window_start: float | None = None
-    _ptp_daemon_warns_in_window: int = 0
-    _ptp_daemon_warns_suppressed: int = 0
+    _ptp_daemon: PtpDaemon | None = None
     _unsub_timeline_rate: Callable[[], None] | None = None
-    _ptp_daemon_restart_task: asyncio.Task[None] | None = None
+    _unsub_player_or_queue_updated: Callable[[], None] | None = None
 
     @property
     def bridge_manager(self) -> SendspinBridgeManager:
@@ -142,94 +123,51 @@ class AirPlayProvider(PlayerProvider):
         """
         Return if the shared PTP clock daemon process is alive.
 
-        This reflects process liveness only (spawned, not closed, still
-        running). It says nothing about whether streams can use it: a daemon
-        that never bound its ports stays alive and reports True here while every
-        group silently degrades to NTP. Use :attr:`ptp_daemon_ready` for the
-        real state, or :meth:`wait_ptp_daemon_ready` to wait for it.
+        This reflects process liveness only; use :attr:`ptp_daemon_ready` for
+        the real state, or :meth:`wait_ptp_daemon_ready` to wait for it.
         """
-        return (
-            self._ptp_daemon is not None
-            and not self._ptp_daemon.closed
-            and self._ptp_daemon.returncode is None
-        )
+        return self._ptp_daemon is not None and self._ptp_daemon.running
 
     @property
     def ptp_daemon_ready(self) -> bool:
-        """
-        Return whether the shared PTP clock daemon is serving streams right now.
-
-        This is the condition a session actually gates on: the daemon has bound
-        the privileged PTP ports (UDP 319/320), opened its control channel, and
-        is still alive.
-        """
-        return (
-            self.ptp_daemon_running
-            and self._ptp_daemon_ready is not None
-            and self._ptp_daemon_ready.is_set()
-        )
+        """Return whether the shared PTP clock daemon is serving streams right now."""
+        return self._ptp_daemon is not None and self._ptp_daemon.ready
 
     async def wait_ptp_daemon_ready(self, timeout: float = PTP_DAEMON_READY_TIMEOUT) -> bool:
         """
         Wait until the shared PTP clock daemon is ready to serve streams.
 
-        Readiness means the daemon has bound the privileged PTP ports (UDP
-        319/320) and opened its control channel - not merely that the process is
-        alive. A stream session gates its group-wide timing decision on this so
-        it never attaches members to a clock that is not yet serving.
-
         :param timeout: Maximum seconds to wait for the readiness signal.
-        :return: True if the daemon has signalled readiness, False otherwise
-            (never started, failed to bind, or not ready within the timeout).
+        :return: True if the daemon has signalled readiness, False otherwise.
         """
-        event = self._ptp_daemon_ready
-        daemon = self._ptp_daemon
-        if event is None or daemon is None or daemon.closed or daemon.returncode is not None:
+        if self._ptp_daemon is None:
             return False
-        if event.is_set():
-            return True
-
-        ready_task = asyncio.create_task(event.wait())
-        exit_task = asyncio.create_task(daemon.wait())
-        try:
-            done, _ = await asyncio.wait(
-                (ready_task, exit_task),
-                timeout=timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            return (
-                ready_task in done
-                and event.is_set()
-                and self._ptp_daemon is daemon
-                and not daemon.closed
-                and daemon.returncode is None
-            )
-        finally:
-            ready_task.cancel()
-            exit_task.cancel()
-            await asyncio.gather(ready_task, exit_task, return_exceptions=True)
+        return await self._ptp_daemon.wait_ready(timeout)
 
     def handle_remote_command(
         self,
         player: AirPlayPlayer,
         command: AirPlayRemoteCommand,
         interval_ms: int | None = None,
+        position_ms: int | None = None,
+        shuffle_enabled: bool | None = None,
+        repeat_mode: RepeatMode | None = None,
     ) -> None:
         """
-        Dispatch a transport command received from an AirPlay receiver.
+        Dispatch a command received from an AirPlay receiver.
 
         :param player: The player whose receiver sent the command.
         :param command: The command received.
         :param interval_ms: The distance of a skip, in milliseconds; negative skips back.
+        :param position_ms: The position a seek goes to, in milliseconds.
+        :param shuffle_enabled: Whether a shuffle asks to play shuffled.
+        :param repeat_mode: The mode a repeat asks for.
         """
         # a speaker of a set controls its set
         if (owner := player.owner) is None:
             return
         player = owner
-        player_id = self.bridge_manager.get_transport_command_target(player.protocol_id) or (
-            player.player.player_id if player.player else None
-        )
-        if player_id is None:
+        if (player_id := self._remote_command_target(player)) is None:
             return
         # Some receivers echo play (or play/pause) as confirmation of a command from MA,
         # also while MA's own stream to them is still starting.
@@ -245,14 +183,59 @@ class AirPlayProvider(PlayerProvider):
             case AirPlayRemoteCommand.PLAY_PAUSE:
                 if not stream_starting:
                     self.mass.create_task(self.mass.players.cmd_play_pause(player_id))
+            case AirPlayRemoteCommand.STOP:
+                self.mass.create_task(self.mass.players.cmd_stop(player_id))
             case AirPlayRemoteCommand.NEXT:
                 self.mass.create_task(self.mass.players.cmd_next_track(player_id))
             case AirPlayRemoteCommand.PREVIOUS:
                 self.mass.create_task(self.mass.players.cmd_previous_track(player_id))
+            case AirPlayRemoteCommand.SEEK if position_ms is not None:
+                self.mass.create_task(
+                    self.mass.players.cmd_seek(player_id, round(position_ms / 1000))
+                )
             case AirPlayRemoteCommand.SKIP if interval_ms:
                 self.mass.create_task(
                     self.mass.players.cmd_skip(player_id, round(interval_ms / 1000))
                 )
+            case AirPlayRemoteCommand.SHUFFLE if shuffle_enabled is not None:
+                self.mass.create_task(
+                    self.mass.players.cmd_shuffle(player_id, shuffle_enabled=shuffle_enabled)
+                )
+            case AirPlayRemoteCommand.REPEAT if repeat_mode is not None:
+                self.mass.create_task(self.mass.players.cmd_repeat(player_id, repeat_mode))
+
+    def get_remote_controls(self, player: AirPlayPlayer) -> RemoteControls:
+        """
+        Return the controls the receiver of a player can offer for what it plays.
+
+        :param player: The player whose receiver offers them; a speaker of a set offers those
+            of its set.
+        """
+        target = None
+        if (owner := player.owner) is not None and (
+            target_id := self._remote_command_target(owner)
+        ):
+            target = self.mass.players.get_player(target_id)
+        if target is None:
+            return RemoteControls(supported_remote_commands(None, None))
+        # the media of the owner: that of a group member follows it only after a moment
+        playback_owner = self.mass.players.get_playback_owner(target)
+        playing = get_active_queue_or_source(self.mass, playback_owner)
+        repeat_mode = playing.repeat_mode if playing else None
+        return RemoteControls(
+            supported_remote_commands(
+                playing,
+                playback_owner.current_media,
+                keeps_first_list=is_apple_tv(
+                    player.device_info.manufacturer, player.device_info.model
+                ),
+            ),
+            shuffle_enabled=bool(playing and playing.shuffle_enabled),
+            # a mode a source has not told, or that Music Assistant cannot name, shows as off
+            repeat_mode=(
+                repeat_mode if repeat_mode and repeat_mode != RepeatMode.UNKNOWN else RepeatMode.OFF
+            ),
+        )
 
     def get_set_carrier(self, set_id: str) -> AirPlayPlayer | None:
         """
@@ -370,8 +353,8 @@ class AirPlayProvider(PlayerProvider):
         # (group player id, render key) -> unix ms. The controller
         # forwards a group-entity announcement to every member concurrently;
         # each call arms its own member and reuses the instant the first call
-        # planned, so all rooms render the clip in sync (managed by
-        # announce.py, pruned as plans pass).
+        # planned, so all rooms render the clip in sync (see
+        # shared_announcement_instant, pruned as plans pass).
         self._announce_plans: dict[tuple[str, str], int] = {}
 
         # Initialize Sendspin bridge manager for protocol linking
@@ -391,14 +374,22 @@ class AirPlayProvider(PlayerProvider):
         self._dacp_info = await self._create_dacp_service_info(dacp_port)
         await self._register_dacp_service()
 
-        # Run one shared PTP clock daemon for the provider lifetime: all native
+        # Hold the shared PTP clock daemon for the provider lifetime: all native
         # AirPlay 2 streams attach to it (--ptp-shared) so multi-room sync groups
         # lock to a single grandmaster while UDP 319/320 is bound only once.
-        await self._start_ptp_daemon()
+        self._ptp_daemon = PtpDaemon.get(self.mass)
+        await self._ptp_daemon.acquire(
+            self.instance_id,
+            self.logger,
+            trace=bool(self.config.get_value(CONF_VERBOSE_PTP_LOGGING)),
+        )
         # The daemon is restarted on a new rate of the timeline; a stream cannot
         # follow one, so the rate waits until none runs.
         self._unsub_timeline_rate = self.mass.timeline_clock.add_rate_listener(
-            self._on_timeline_rate_changed, pinned=self._has_running_streams
+            pinned=self._has_running_streams
+        )
+        self._unsub_player_or_queue_updated = self.mass.subscribe(
+            self._on_player_or_queue_updated, (EventType.PLAYER_UPDATED, EventType.QUEUE_UPDATED)
         )
 
     async def update_config(self, config: ProviderConfig, changed_keys: set[str]) -> None:
@@ -408,6 +399,21 @@ class AirPlayProvider(PlayerProvider):
         # so realign pyatv's logger here
         if f"values/{CONF_LOG_LEVEL}" in changed_keys:
             self._set_pyatv_log_level()
+
+    async def confirm_mdns_service_removed(self, name: str) -> bool:
+        """Return whether a service that is gone from mDNS is really gone."""
+        if not name.endswith(RAOP_DISCOVERY_TYPE):
+            return True
+        if (player := self.get_player(get_protocol_id(name.split("@", 1)[0]))) is None:
+            return True
+        if not await self.mass.discovery.async_confirm_mdns_service(
+            RAOP_DISCOVERY_TYPE, name, player.address
+        ):
+            return True
+        # its record ran out without a refresh, which happens when multicast gets lost, or the
+        # device restarted its network
+        self.logger.debug("%s still answers on mDNS, keeping it", player.display_name)
+        return False
 
     async def on_mdns_service_state_change(
         self, name: str, state_change: ServiceStateChange, info: AsyncServiceInfo | None
@@ -439,6 +445,9 @@ class AirPlayProvider(PlayerProvider):
         else:
             return
         protocol_id = get_protocol_id(raw_id)
+        if state_change == ServiceStateChange.Removed and self._is_announced(protocol_id):
+            # it is back since its goodbye, or on the network under a new name
+            return
         if pair_id := self._note_pair_record(protocol_id, info):
             await self._replay_pair_records(pair_id, protocol_id)
         if (membership := self._membership_of(protocol_id, info)) and membership.position == 0:
@@ -452,9 +461,10 @@ class AirPlayProvider(PlayerProvider):
             return
         # handle removed player
         if state_change == ServiceStateChange.Removed:
-            if _player := self.get_protocol(protocol_id):
+            if _player := self.get_player(protocol_id):
                 # the player has become unavailable
                 self.logger.debug("Player offline: %s", _player.display_name)
+                await self._hand_over_group(_player)
                 # Remove the Sendspin bridge first
                 await self._bridge_manager.remove_bridge(protocol_id)
                 await self.mass.players.unregister(protocol_id)
@@ -494,21 +504,13 @@ class AirPlayProvider(PlayerProvider):
         if self._unsub_timeline_rate is not None:
             self._unsub_timeline_rate()
             self._unsub_timeline_rate = None
-        # terminate the shared PTP clock daemon
-        self._ptp_daemon_stop_requested = True
-        if self._ptp_daemon_ready is not None:
-            self._ptp_daemon_ready.clear()
-        if (restart_task := self._ptp_daemon_restart_task) is not None:
-            # it stops at the flag, and closes a daemon it spawned meanwhile
-            await asyncio.wait([restart_task])
-        ptp_stdout_task = self._ptp_daemon_stdout_task
-        if ptp_stdout_task and not ptp_stdout_task.done():
-            ptp_stdout_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await ptp_stdout_task
-        if self._ptp_daemon and not self._ptp_daemon.closed:
-            await self._ptp_daemon.close()
-        self._ptp_daemon = None
+        if self._unsub_player_or_queue_updated is not None:
+            self._unsub_player_or_queue_updated()
+            self._unsub_player_or_queue_updated = None
+        # release the shared PTP clock daemon (stopped once nobody holds it)
+        if self._ptp_daemon is not None:
+            await self._ptp_daemon.release(self.instance_id)
+            self._ptp_daemon = None
         # shutdown DACP server
         if self._dacp_server:
             self._dacp_server.close()
@@ -582,6 +584,37 @@ class AirPlayProvider(PlayerProvider):
         else:
             logging.getLogger("pyatv").setLevel(max(self.logger.level + 10, logging.INFO))
 
+    async def _hand_over_group(self, protocol: AirPlayPlayer) -> None:
+        """
+        Let another member lead what a group player plays, when this player led it.
+
+        :param protocol: The protocol of the player, whose device left the network.
+        """
+        players = self.mass.players
+        player = protocol.player
+        if player is None or player.synced_to or not (group_id := player.active_group):
+            return
+        output = player.resolve_output_protocol()
+        # it can play over another protocol of its device, or over a bridge on this one
+        if output is None or protocol.protocol_id not in (
+            output.protocol_id,
+            output.underlying_protocol_id,
+        ):
+            return
+        # never waits: a command that holds one can itself wait for a speaker to show up
+        async with (
+            players.get_player_lock_if_free(group_id) as group_free,
+            players.get_player_lock_if_free(player.player_id) as player_free,
+        ):
+            if not (group_free and player_free):
+                return
+            try:
+                await players.handle_session_leader_loss(player, output)
+            except Exception as err:  # noqa: BLE001 - the device is gone, whatever its group does
+                self.logger.warning(
+                    "Could not hand over the group led by %s: %s", protocol.display_name, err
+                )
+
     async def _setup_player(  # noqa: PLR0915
         self, protocol_id: str, display_name: str, discovery_info: AsyncServiceInfo
     ) -> None:
@@ -652,9 +685,10 @@ class AirPlayProvider(PlayerProvider):
         )
 
         prefer_ipv6 = ":" in str(self.mass.streams.publish_ip)
-        address = get_primary_ip_address_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
-        if not address:
+        addresses = get_ip_addresses_from_zeroconf(discovery_info, prefer_ipv6=prefer_ipv6)
+        if not addresses:
             return  # should not happen, but guard just in case
+        address = addresses[0]
 
         # if we reach this point, all preflights are ok and we can create the player
         self.logger.debug("Discovered AirPlay device %s on %s", display_name, address)
@@ -675,8 +709,11 @@ class AirPlayProvider(PlayerProvider):
             return
 
         # Get stored volume from playerconfig
-        volume = int(
-            self.mass.config.get_protocol_value(protocol_id, CONF_STORED_VOLUME, FALLBACK_VOLUME)
+        stored_volume = self.mass.config.get_protocol_value(protocol_id, CONF_STORED_VOLUME)
+        volume = (
+            FALLBACK_VOLUME
+            if stored_volume is None
+            else stored_volume_to_level(manufacturer, cast("float", stored_volume))
         )
 
         # Final check before registration to handle race conditions
@@ -758,14 +795,13 @@ class AirPlayProvider(PlayerProvider):
             # not attached: the user disabled the player (e.g. a Mac, disabled by default)
             return
 
-        # A receiver only publishes its audio formats (and so whether it can do
-        # 24-bit) in its /info response, never in its mDNS records, so ask it
-        # directly. Off the discovery path: mdns callbacks are serialized per
-        # provider, so an unreachable device must not hold up the next player.
+        # Another device can answer for the host name of the record, and a receiver only
+        # publishes its audio formats (and so whether it can do 24-bit) in its /info
+        # response, never in its mDNS records: the /info answer at each address tells both.
+        # Off the discovery path: mdns callbacks are serialized per provider, so an
+        # unreachable device must not hold up the next player.
         if airplay_discovery_info and airplay_discovery_info.port:
-            self.mass.create_task(
-                self._learn_audio_formats(player, address, airplay_discovery_info.port)
-            )
+            self.mass.create_task(player.select_address(addresses, airplay_discovery_info.port))
 
         # Set up Sendspin bridge for protocol linking (if Sendspin provider is available)
         await self._bridge_manager.evaluate_bridge(player)
@@ -919,6 +955,17 @@ class AirPlayProvider(PlayerProvider):
         self._pair_carriers[pair_id] = carrier
         return pair_id
 
+    def _is_announced(self, protocol_id: str) -> bool:
+        """
+        Return whether a device has a _raop._tcp record on the network, under any name.
+
+        :param protocol_id: Protocol id of the device.
+        """
+        return any(
+            get_protocol_id(name.split("@", 1)[0]) == protocol_id
+            for name in self.mass.discovery.get_mdns_service_names(RAOP_DISCOVERY_TYPE)
+        )
+
     def _has_stored_player(self, protocol_id: str) -> bool:
         """
         Return whether a device has a stored player.
@@ -1003,11 +1050,6 @@ class AirPlayProvider(PlayerProvider):
             await session.remove_client(speaker, reason=reason)
         speaker.stream = None
 
-    async def _learn_audio_formats(self, player: AirPlayPlayer, host: str, port: int) -> None:
-        """Read the audio formats a receiver advertises, so 24-bit can be auto-enabled."""
-        if formats := await probe_audio_formats(self.mass, host, port):
-            player.advertised_audio_formats = formats
-
     async def _is_own_airplay_receiver(
         self, display_name: str, discovery_info: AsyncServiceInfo
     ) -> bool:
@@ -1018,8 +1060,15 @@ class AirPlayProvider(PlayerProvider):
         :param discovery_info: The mdns service info that triggered the discovery.
         """
         from music_assistant.providers.airplay_receiver import (  # noqa: PLC0415
+            airplay_receiver_mdns_host,
             airplay_receiver_ports,
         )
+
+        # Our receivers are announced under a host name of their own: recognise them by it
+        # first, as the address check below misses while this host's addresses change.
+        advertised_host = (discovery_info.server or "").lower()
+        if advertised_host == airplay_receiver_mdns_host(self.mass.server_id).lower():
+            return True
 
         # Collect the advertised names and ports of all configured AirPlay Receiver
         # instances from raw config storage: this works regardless of provider load
@@ -1172,12 +1221,12 @@ class AirPlayProvider(PlayerProvider):
     ) -> AsyncServiceInfo | None:
         """Find a cached mDNS service of the given type that the predicate accepts."""
         service_type_lower = service_type.lower()
-        for mdns_name in set(self.mass.discovery.aiozc.zeroconf.cache.cache):
+        for mdns_name in set(self.mass.discovery.player_aiozc.zeroconf.cache.cache):
             if service_type_lower not in mdns_name or mdns_name == service_type_lower:
                 continue
             discovery_info = AsyncServiceInfo(service_type, mdns_name)
             if not await discovery_info.async_request(
-                self.mass.discovery.aiozc.zeroconf,
+                self.mass.discovery.player_aiozc.zeroconf,
                 3000,
             ):
                 continue
@@ -1287,216 +1336,27 @@ class AirPlayProvider(PlayerProvider):
         await asyncio.sleep(DACP_RECLAIM_DELAY)
         await aiozc.async_register_service(self._dacp_info)
 
-    async def _start_ptp_daemon(self) -> None:
-        """Spawn the shared PTP clock daemon (cliairplay --ptp-daemon)."""
-        try:
-            cli_binary = await get_cli_binary()
-        except RuntimeError as err:
-            self.logger.warning(
-                "cliairplay binary unavailable (%s) - "
-                "PTP timing is degraded, AirPlay 2 streams fall back to NTP",
-                err,
-            )
-            return
-        # Advertise the same grandmaster identity as the per-stream sessions
-        # (which derive their PTP clock id from --dacp), so receivers see one
-        # consistent clock whether the daemon or an in-process engine serves it.
-        args = [cli_binary, "--ptp-daemon", "--dacp", self.dacp_id]
-        if_arg = await self.mass.streams.get_source_ip()
-        if if_arg:
-            args += ["--if", if_arg]
-        # Read after the last await before the spawn. A new rate while the daemon spawns
-        # finds no daemon to restart, so the timeline is checked again once it runs.
-        clock_args = cli_clock_args(self.mass.timeline_clock)
-        args += clock_args
-        # The daemon runs quiet by default: its per-packet PTP tracing
-        # (Announce/Sync/Delay_Req, ~10 lines/s) needs BOTH verbose logging and
-        # the dedicated opt-in, so ordinary verbose sessions are not flooded
-        # with timing chatter that only matters for clock-sync debugging.
-        if self.logger.isEnabledFor(VERBOSE_LOG_LEVEL) and self.config.get_value(
-            CONF_VERBOSE_PTP_LOGGING
-        ):
-            args += ["--debug", "10"]
-        # The binding the daemon ends up with is the first thing needed when triaging
-        # timing issues from a user's log, and it is invisible otherwise: --if is left
-        # out entirely for a default bind ip.
-        self.logger.debug("Starting shared PTP clock daemon: if=%s", if_arg or "<all interfaces>")
-        daemon = AsyncProcess(args, stdout=True, stderr=True, name="cliairplay-ptp-daemon")
-        # (Re)gate readiness for this daemon instance: not ready until a reader
-        # sees the "daemon up" line (a restart clears any previous readiness).
-        if self._ptp_daemon_ready is None:
-            self._ptp_daemon_ready = asyncio.Event()
-        else:
-            self._ptp_daemon_ready.clear()
-        self._reset_ptp_daemon_warn_budget()
-        await daemon.start()
-        if self._ptp_daemon_stop_requested:
-            # the provider was unloaded while the daemon spawned
-            await daemon.close()
-            return
-        self._ptp_daemon = daemon
-        self._ptp_daemon_started = time.monotonic()
-        daemon.attach_stderr_reader(self.mass.create_task(self._ptp_daemon_stderr_reader(daemon)))
-        self._ptp_daemon_stdout_task = self.mass.create_task(self._ptp_daemon_stdout_reader(daemon))
-        self.mass.create_task(self._ptp_daemon_monitor(daemon))
-        if cli_clock_args(self.mass.timeline_clock) != clock_args:
-            await self._restart_ptp_daemon()
-
-    async def _ptp_daemon_stderr_reader(self, daemon: AsyncProcess) -> None:
-        """Forward PTP daemon stderr output to the debug log."""
-        async for line in daemon.iter_stderr():
-            self._handle_ptp_daemon_line(line)
-
-    async def _ptp_daemon_stdout_reader(self, daemon: AsyncProcess) -> None:
-        """Drain (and debug-log) the PTP daemon stdout pipe."""
-        buffer = b""
-        while chunk := await daemon.read(1024):
-            buffer += chunk
-            while b"\n" in buffer:
-                raw_line, buffer = buffer.split(b"\n", 1)
-                if line := raw_line.decode("utf-8", errors="ignore").strip():
-                    self._handle_ptp_daemon_line(line)
-
-    def _handle_ptp_daemon_line(self, line: str) -> None:
-        """Log a PTP daemon output line and detect its readiness signal."""
-        # Routine daemon output is verbose-only so it never floods a user's log
-        # (the per-packet timing trace only runs at verbose in the first place).
-        lowered = line.lower()
-        if any(marker in lowered for marker in CLI_PROBLEM_MARKERS):
-            self._warn_ptp_daemon_line(line)
-        else:
-            self.logger.log(VERBOSE_LOG_LEVEL, "PTP daemon: %s", line)
-        # The readiness marker is matched on either pipe: the daemon's diagnostic
-        # output is not contractually stdout-vs-stderr, so both readers feed this
-        # handler and setting the event is idempotent.
-        if (
-            (event := self._ptp_daemon_ready) is not None
-            and not event.is_set()
-            and PTP_DAEMON_READY_MARKER in line
-        ):
-            self.logger.debug("Shared PTP clock daemon reported ready")
-            event.set()
-
-    def _reset_ptp_daemon_warn_budget(self) -> None:
-        """
-        Give a newly spawned daemon a full warning budget of its own.
-
-        The budget is per daemon, not per provider: a daemon that spent it
-        before crashing would otherwise have its replacement's startup failure -
-        the one line worth reading - suppressed for the rest of the window.
-        Whatever the old daemon had held back is reported on the way out rather
-        than dropped.
-        """
-        if self._ptp_daemon_warns_suppressed:
-            self.logger.warning(
-                "PTP daemon: %d further problem line(s) from the previous daemon were "
-                "suppressed; enable verbose logging to see them all",
-                self._ptp_daemon_warns_suppressed,
-            )
-        self._ptp_daemon_warn_window_start = None
-        self._ptp_daemon_warns_in_window = 0
-        self._ptp_daemon_warns_suppressed = 0
-
-    def _warn_ptp_daemon_line(self, line: str) -> None:
-        """
-        Warn about a daemon line that reads like a problem, at a bounded rate.
-
-        The markers are broad by design, and "error" is ordinary vocabulary in
-        clock telemetry (offset error, path delay error), so one matching line
-        in the daemon's per-packet trace would fill a user's log with warnings.
-        A burst still gets through - which is what a real one-shot daemon
-        failure looks like - and the rest of the window is counted and reported
-        once instead. Suppressed lines still reach the verbose log.
-
-        :param line: The daemon output line that matched a problem marker.
-        """
-        now = time.monotonic()
-        window_start = self._ptp_daemon_warn_window_start
-        # None means no window is open yet, which is not the same as one that
-        # started at monotonic zero: time.monotonic() counts from boot on Linux,
-        # so a server started in the first minute of uptime would otherwise get
-        # a first window shorter than the rest.
-        if window_start is None or now - window_start >= PTP_DAEMON_WARN_WINDOW:
-            if self._ptp_daemon_warns_suppressed:
-                self.logger.warning(
-                    "PTP daemon: %d further problem line(s) were suppressed over the last "
-                    "%.0fs; enable verbose logging to see them all",
-                    self._ptp_daemon_warns_suppressed,
-                    PTP_DAEMON_WARN_WINDOW,
-                )
-            self._ptp_daemon_warn_window_start = now
-            self._ptp_daemon_warns_in_window = 0
-            self._ptp_daemon_warns_suppressed = 0
-        if self._ptp_daemon_warns_in_window < PTP_DAEMON_WARN_BURST:
-            self._ptp_daemon_warns_in_window += 1
-            self.logger.warning("PTP daemon: %s", line)
-            return
-        self._ptp_daemon_warns_suppressed += 1
-        self.logger.log(VERBOSE_LOG_LEVEL, "PTP daemon: %s", line)
-
-    async def _ptp_daemon_monitor(self, daemon: AsyncProcess) -> None:
-        """Watch the PTP daemon process and restart it once if it crashes."""
-        returncode = await daemon.wait()
-        if self._ptp_daemon_stop_requested or self._ptp_daemon is not daemon:
-            return
-        self._ptp_daemon = None
-        # Crash detected: drop readiness immediately so a session starting during
-        # the restart window degrades consistently instead of attaching to a dead
-        # clock (a restart re-sets it once the new daemon reports ready).
-        if self._ptp_daemon_ready is not None:
-            self._ptp_daemon_ready.clear()
-        runtime = time.monotonic() - self._ptp_daemon_started
-        if runtime < 5:
-            # immediate exit: UDP 319/320 already taken or missing privileges
-            # (root or CAP_NET_BIND_SERVICE) - streams fall back to their
-            # in-process timing engine, so playback keeps working.
-            self.logger.warning(
-                "PTP clock daemon could not start (exit code %s) - PTP timing is degraded. "
-                "Multi-room sync of native AirPlay 2 players may drift; ensure UDP ports "
-                "319/320 are free and run the server as root or grant cliairplay "
-                "CAP_NET_BIND_SERVICE.",
-                returncode,
-            )
-            return
-        if not self._ptp_daemon_restarted:
-            self._ptp_daemon_restarted = True
-            self.logger.warning(
-                "PTP clock daemon stopped unexpectedly (exit code %s) - restarting", returncode
-            )
-            await self._start_ptp_daemon()
-            return
-        self.logger.warning(
-            "PTP clock daemon stopped again (exit code %s) - giving up. "
-            "PTP timing is degraded until the provider is reloaded.",
-            returncode,
-        )
-
-    def _on_timeline_rate_changed(self) -> None:
-        """Put the shared PTP clock daemon on the new rate of the timeline."""
-        self._ptp_daemon_restart_task = self.mass.create_task(self._restart_ptp_daemon())
-
-    async def _restart_ptp_daemon(self) -> None:
-        """Restart a running shared PTP clock daemon, so it runs on the current timeline."""
-        if (daemon := self._ptp_daemon) is None or self._ptp_daemon_stop_requested:
-            return
-        # Detached first, so its monitor takes this exit for a wanted one, and with
-        # readiness dropped, so no stream attaches to it on its way out.
-        self._ptp_daemon = None
-        if self._ptp_daemon_ready is not None:
-            self._ptp_daemon_ready.clear()
-        if (stdout_task := self._ptp_daemon_stdout_task) and not stdout_task.done():
-            stdout_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await stdout_task
-        await daemon.close()
-        if not self._ptp_daemon_stop_requested:
-            await self._start_ptp_daemon()
-
     def _has_running_streams(self) -> bool:
         """Return whether a cliairplay stream process runs."""
         return any(
             player.stream is not None and player.stream.running
             for player in [*self.get_players(), *self._speakers.values()]
+        )
+
+    async def _on_player_or_queue_updated(self, event: MassEvent) -> None:
+        """Keep the controls each receiver offers in line with what it plays, and how."""
+        for player in [*self.get_players(), *self._speakers.values()]:
+            if (stream := player.stream) is not None and stream.running:
+                await stream.send_remote_controls()
+
+    def _remote_command_target(self, player: AirPlayPlayer) -> str | None:
+        """
+        Return the id of the player the commands of a receiver act on.
+
+        :param player: The player the receiver plays for, not a speaker of a set.
+        """
+        return self.bridge_manager.get_transport_command_target(player.protocol_id) or (
+            player.player.player_id if player.player else None
         )
 
     async def _handle_dacp_request(  # noqa: C901, PLR0912, PLR0915
@@ -1574,7 +1434,7 @@ class AirPlayProvider(PlayerProvider):
             elif path == "/ctrl-int/1/playpause":
                 self.handle_remote_command(player, AirPlayRemoteCommand.PLAY_PAUSE)
             elif path == "/ctrl-int/1/stop":
-                self.mass.create_task(self.mass.players.cmd_stop(player_id))
+                self.handle_remote_command(player, AirPlayRemoteCommand.STOP)
             elif path == "/ctrl-int/1/volumeup":
                 self.mass.create_task(self.mass.players.cmd_volume_up(player_id))
             elif path == "/ctrl-int/1/volumedown":
@@ -1607,21 +1467,9 @@ class AirPlayProvider(PlayerProvider):
                 # The player hands a new level back exactly as reported, so it cannot start
                 # a pingpong of volume changes
                 airplay_volume = float(path.split("dmcp.device-volume=", 1)[-1])
-                if airplay_volume <= AIRPLAY_VOLUME_MUTE:
-                    player._attr_volume_muted = True
-                    if player.stream and player.stream.running:
-                        self.mass.create_task(player.stream.send_cli_command("VOLUME=0"))
-                    player.update_state()
-                    self.bridge_manager.sync_volume(player.protocol_id)
-                else:
-                    if player.volume_muted:
-                        player._attr_volume_muted = False
-                        if player.stream and player.stream.running:
-                            self.mass.create_task(
-                                player.stream.send_cli_command(f"VOLUME={player.volume_level or 0}")
-                            )
-                    volume = convert_airplay_volume(airplay_volume)
-                    player.update_volume_from_device(volume, airplay_volume)
+                player.update_volume_from_device(
+                    player.level_from_airplay_volume(airplay_volume), airplay_volume
+                )
             elif "dmcp.volume=" in path:
                 # volume change request from device (e.g. volume buttons)
                 volume = int(path.split("dmcp.volume=", 1)[-1])
@@ -1637,13 +1485,15 @@ class AirPlayProvider(PlayerProvider):
                     # Already handling a prevent-playback for this stream
                     # (duplicate message while ungroup/stop is still in progress)
                     self.logger.debug("Ignoring duplicate prevent-playback for %s", player.name)
-                elif not player.stream.connected:
+                elif not player.stream.started:
                     # Some devices (e.g. Denon AVR-X2700H) emit a transient
-                    # prevent-playback=1/=0 pair during RAOP session setup.
-                    # A real "device switched off / source switched" event only happens
-                    # once the stream is actually established, so ignore these.
+                    # prevent-playback=1/=0 pair during RAOP session setup. A Sonos Port can
+                    # send one just after it connected, when it still holds the session it
+                    # lost the network on.
+                    # A real "device switched off / source switched" event only counts
+                    # once playback on the stream has started, so ignore these.
                     self.logger.debug(
-                        "Ignoring prevent-playback for %s - stream not yet established",
+                        "Ignoring prevent-playback for %s - stream not yet started",
                         player.name,
                     )
                 else:
@@ -1704,9 +1554,9 @@ class AirPlayProvider(PlayerProvider):
 
         Those releases marked a player whenever the binary reported an auth-shaped
         rejection, without separating a password challenge from a device that
-        refused the handshake outright. The refusals put players that have no
-        password at all into a setup flow only a password could leave, so the
-        verdicts are dropped and left to be earned again on the next connect.
+        refused the handshake or the pairing attempt. The refusals put players that
+        have no password at all into a setup flow only a password could leave, so
+        the verdicts are dropped and left to be earned again on the next connect.
         """
         if self.mass.config.get_raw_provider_config_value(
             self.instance_id, CONF_PASSWORD_MARKERS_REVIEWED, False

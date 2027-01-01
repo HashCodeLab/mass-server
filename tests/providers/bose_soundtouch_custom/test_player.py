@@ -290,10 +290,13 @@ async def test_pressed_preset_plays_the_mapped_content() -> None:
         )
     )
     protocol.mass.player_queues.play_media = AsyncMock()  # type: ignore[method-assign]
+    protocol.mass.player_queues.queue_id_for = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda player_id: f"queue_of_{player_id}"
+    )
 
     await protocol._handle_preset_pressed(3)
     protocol.mass.player_queues.play_media.assert_awaited_once_with(
-        queue_id=player.player_id, media="library://playlist/7"
+        queue_id=f"queue_of_{player.player_id}", media="library://playlist/7"
     )
 
     protocol.mass.player_queues.play_media.reset_mock()

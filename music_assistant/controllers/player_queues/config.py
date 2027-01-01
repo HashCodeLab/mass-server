@@ -31,29 +31,22 @@ from music_assistant_models.enums import (
 from music_assistant.constants import (
     CONF_CROSSFADE_MODE,
     CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_SMART_CROSSFADE_STYLE,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VALUE_GLOBAL,
     CONF_VOLUME_NORMALIZATION,
+    SmartCrossfadeStyle,
 )
 from music_assistant.controllers.player_queues.autoplay import (
     AUTOPLAY_MODE_DEFAULT_VALUE,
     AutoplayMode,
 )
 from music_assistant.controllers.player_queues.constants import (
-    CLICK_ACTION_BROWSE,
-    CLICK_ACTION_DEFAULT_VALUE,
-    CLICK_ACTION_PLAY,
     CONF_AUTOPLAY_ENABLED,
     CONF_AUTOPLAY_MODE,
     CONF_AUTOPLAY_PLAYLIST,
     CONF_CROSSFADE_ENABLED,
-    CONF_DEFAULT_CLICK_ACTION_ALBUM,
-    CONF_DEFAULT_CLICK_ACTION_ARTIST,
-    CONF_DEFAULT_CLICK_ACTION_GENRE,
-    CONF_DEFAULT_CLICK_ACTION_PLAYLIST,
-    CONF_DEFAULT_CLICK_ACTION_RADIO,
-    CONF_DEFAULT_CLICK_ACTION_TRACK,
     CONF_DEFAULT_ENQUEUE_OPTION_ALBUM,
     CONF_DEFAULT_ENQUEUE_OPTION_ARTIST,
     CONF_DEFAULT_ENQUEUE_OPTION_AUDIOBOOK,
@@ -75,11 +68,11 @@ from music_assistant.controllers.player_queues.constants import (
     CONF_SMART_SHUFFLE_ARTIST_RECENCY,
     CONF_SMART_SHUFFLE_DUPLICATE_GAP,
     CONF_SMART_SHUFFLE_ENABLED,
-    CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
     CONF_SMART_SHUFFLE_SONG_RECENCY,
     DEFAULT_AUTOPLAY_ENABLED,
     DEFAULT_CROSSFADE_ENABLED,
     DEFAULT_PAUSE_TIMEOUT,
+    ENQUEUE_OPTION_AUTO,
     ENQUEUE_ORDER_ARTIST_DEFAULT_VALUE,
     ENQUEUE_SELECT_ALBUM_DEFAULT_VALUE,
     ENQUEUE_SELECT_ARTIST_DEFAULT_VALUE,
@@ -104,6 +97,7 @@ CATEGORY_ITEMS_TO_SELECT = "items_to_select"
 CATEGORY_DEFAULT_ENQUEUE_OPTION = "default_enqueue_option"
 CATEGORY_CLICK_ACTIONS = "click_actions"
 CATEGORY_SMART_SHUFFLE = "smart_shuffle"
+CATEGORY_AVOID_REPEATS = "avoid_repeats"
 CATEGORY_AUTOPLAY = "autoplay"
 CATEGORY_CROSSFADE = "crossfade"
 CATEGORY_VOLUME_NORMALIZATION = "volume_normalization"
@@ -114,10 +108,10 @@ def core_config_entries(mass: MusicAssistant) -> tuple[ConfigEntry, ...]:
     """
     Return the core-module (global) config entries for the Player Queues controller.
 
-    These are the queue-controller-wide defaults: the per-media-type enqueue behaviour, the click
-    actions clients apply to a media item, plus the global smart-shuffle, autoplay, crossfade and
-    volume-normalization settings that individual queues follow (via their "global" option) or
-    override, and how long a queue may stay paused before it is stopped.
+    These are the queue-controller-wide defaults: the per-media-type enqueue behaviour, what
+    clients start when a track from an album or playlist is played, plus the global smart-shuffle,
+    autoplay, crossfade and volume-normalization settings that individual queues follow (via their
+    "global" option) or override, and how long a queue may stay paused before it is stopped.
 
     Kept option-free (the global autoplay-playlist dropdown is populated by the config controller
     when serving the entries to the UI) so this stays cheap for the config parse/value path.
@@ -125,7 +119,7 @@ def core_config_entries(mass: MusicAssistant) -> tuple[ConfigEntry, ...]:
     :param mass: The MusicAssistant instance (read for provider/smart-fades availability).
     """
     return (
-        *_click_action_entries(),
+        *_play_action_entries(),
         *_enqueue_default_entries(),
         *_smart_shuffle_entries(per_queue=False),
         *_autoplay_entries(mass, None, per_queue=False),
@@ -141,14 +135,14 @@ def queue_config_entries(
     """
     Return the per-queue config entries.
 
-    Each headline setting (smart shuffle, autoplay mode, crossfade mode, volume normalization)
-    offers a "global" option — the default — that follows the matching queue-controller value.
+    Each headline setting (smart shuffle, autoplay mode, crossfade mode, smart crossfade style,
+    volume normalization) offers a "global" option — the default — that follows the matching
+    queue-controller value.
     The smart-shuffle recency windows and the crossfade duration are global-only and therefore not
     part of this per-queue schema.
 
     The autoplay_mode select disables the 'similar' option when no provider can supply similar
-    tracks. The crossfade_mode select's smart option is disabled (shown but not selectable) when
-    smart fades can't be used on this server.
+    tracks.
 
     :param mass: The MusicAssistant instance (read for provider/smart-fades availability).
     :param playlist_options: Library playlists to offer for the 'playlist' autoplay mode.
@@ -169,7 +163,6 @@ def _onoff_entry(
     per_queue: bool,
     global_default: str,
     reload_on_change: bool = False,
-    advanced: bool = False,
 ) -> ConfigEntry:
     """
     Build an enabled/disabled select entry, adding the "global" option for the per-queue variant.
@@ -182,7 +175,6 @@ def _onoff_entry(
     :param reload_on_change: When True, changing the per-queue value restarts that queue's playback
         so the change applies immediately (a global change is left to apply on the next track, to
         avoid a disruptive reload of the whole queues core controller).
-    :param advanced: When True, the entry only shows with the advanced settings.
     """
     options = [ConfigValueOption(CONF_VALUE_ENABLED), ConfigValueOption(CONF_VALUE_DISABLED)]
     if per_queue:
@@ -194,23 +186,28 @@ def _onoff_entry(
         default_value=CONF_VALUE_GLOBAL if per_queue else global_default,
         category=category,
         requires_reload=per_queue and reload_on_change,
-        advanced=advanced,
     )
 
 
 def _enqueue_default_entries() -> list[ConfigEntry]:
     """Per-media-type enqueue defaults: how to enqueue them, and which tracks to select."""
     enqueue_options = [
-        ConfigValueOption(QueueOption.PLAY.value),
-        ConfigValueOption(QueueOption.REPLACE.value),
+        ConfigValueOption(QueueOption.PLAY),
+        ConfigValueOption(QueueOption.REPLACE),
     ]
 
-    def _option_entry(key: str, default: str, *, hidden: bool = False) -> ConfigEntry:
+    def _option_entry(
+        key: str,
+        default: str,
+        *,
+        hidden: bool = False,
+        options: list[ConfigValueOption] | None = None,
+    ) -> ConfigEntry:
         return ConfigEntry(
             key=key,
             type=ConfigEntryType.STRING,
             default_value=default,
-            options=enqueue_options,
+            options=options or enqueue_options,
             category=CATEGORY_DEFAULT_ENQUEUE_OPTION,
             hidden=hidden,
             advanced=True,
@@ -219,7 +216,11 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
     return [
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_ARTIST, QueueOption.REPLACE.value),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_ALBUM, QueueOption.REPLACE.value),
-        _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_TRACK, QueueOption.PLAY.value),
+        _option_entry(
+            CONF_DEFAULT_ENQUEUE_OPTION_TRACK,
+            ENQUEUE_OPTION_AUTO,
+            options=[ConfigValueOption(ENQUEUE_OPTION_AUTO), *enqueue_options],
+        ),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_GENRE, QueueOption.REPLACE.value),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_LIVE_SOURCES, QueueOption.REPLACE.value),
         _option_entry(CONF_DEFAULT_ENQUEUE_OPTION_PLAYLIST, QueueOption.REPLACE.value),
@@ -255,9 +256,9 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
             type=ConfigEntryType.STRING,
             default_value=ENQUEUE_ORDER_ARTIST_DEFAULT_VALUE,
             options=[
-                ConfigValueOption(ArtistOrder.SHUFFLED_TRACKS.value),
-                ConfigValueOption(ArtistOrder.RANDOM_ALBUMS.value),
-                ConfigValueOption(ArtistOrder.ALBUMS_BY_RELEASE.value),
+                ConfigValueOption(ArtistOrder.SHUFFLED_TRACKS),
+                ConfigValueOption(ArtistOrder.RANDOM_ALBUMS),
+                ConfigValueOption(ArtistOrder.ALBUMS_BY_RELEASE),
             ],
             category=CATEGORY_ITEMS_TO_SELECT,
         ),
@@ -275,46 +276,27 @@ def _enqueue_default_entries() -> list[ConfigEntry]:
     ]
 
 
-def _click_action_entries() -> list[ConfigEntry]:
+def _play_action_entries() -> list[ConfigEntry]:
     """
-    Define what clients do on a media item click, and what a track row's play button starts.
+    Define what clients start when a track from an album or playlist is played.
 
     Not read by the server itself: these are the shared, discoverable home for behaviour every
     client would otherwise have to define (and diverge on) locally, next to the enqueue defaults
     that already live here.
     """
-    click_options = [ConfigValueOption(CLICK_ACTION_BROWSE), ConfigValueOption(CLICK_ACTION_PLAY)]
     play_action_options = [
         ConfigValueOption(PLAY_ACTION_PLAY_FROM_HERE),
         ConfigValueOption(PLAY_ACTION_PLAY_TRACK),
     ]
-
-    def _entry(key: str, default: str, options: list[ConfigValueOption]) -> ConfigEntry:
-        return ConfigEntry(
+    return [
+        ConfigEntry(
             key=key,
             type=ConfigEntryType.STRING,
-            default_value=default,
-            options=options,
+            default_value=PLAY_ACTION_TRACK_DEFAULT_VALUE,
+            options=play_action_options,
             category=CATEGORY_CLICK_ACTIONS,
         )
-
-    return [
-        _entry(CONF_DEFAULT_CLICK_ACTION_ARTIST, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_ALBUM, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_TRACK, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_GENRE, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_RADIO, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(CONF_DEFAULT_CLICK_ACTION_PLAYLIST, CLICK_ACTION_DEFAULT_VALUE, click_options),
-        _entry(
-            CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK,
-            PLAY_ACTION_TRACK_DEFAULT_VALUE,
-            play_action_options,
-        ),
-        _entry(
-            CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK,
-            PLAY_ACTION_TRACK_DEFAULT_VALUE,
-            play_action_options,
-        ),
+        for key in (CONF_DEFAULT_PLAY_ACTION_ALBUM_TRACK, CONF_DEFAULT_PLAY_ACTION_PLAYLIST_TRACK)
     ]
 
 
@@ -327,19 +309,12 @@ def _smart_shuffle_entries(*, per_queue: bool) -> list[ConfigEntry]:
             per_queue=per_queue,
             global_default=CONF_VALUE_DISABLED,
         ),
-        _onoff_entry(
-            CONF_SMART_SHUFFLE_OPTIMIZE_SMART_FADES,
-            CATEGORY_SMART_SHUFFLE,
-            per_queue=per_queue,
-            global_default=CONF_VALUE_DISABLED,
-            advanced=True,
-        ),
     ]
     if per_queue:
         # the recency windows are global-only tuning (not overridable per queue)
         return entries
-    # global tuning: shown unconditionally, since a per-queue override may enable smart shuffle
-    # even while it is off globally, and these windows still apply to it.
+    # global tuning in a section of its own, shown unconditionally: these windows also apply to
+    # Autoplay, dynamic playlists and a per-queue smart shuffle override while it is off globally
     entries += [
         _recency_entry(
             CONF_SMART_SHUFFLE_SONG_RECENCY,
@@ -372,7 +347,7 @@ def _recency_entry(
         type=ConfigEntryType.STRING,
         options=[ConfigValueOption(str(seconds)) for seconds in options],
         default_value=str(default),
-        category=CATEGORY_SMART_SHUFFLE,
+        category=CATEGORY_AVOID_REPEATS,
         advanced=advanced,
     )
 
@@ -386,13 +361,11 @@ def _autoplay_entries(
         mass.get_providers_supporting_feature(ProviderFeature.SIMILAR_ARTISTS)
     )
     mode_options = [
-        ConfigValueOption(AutoplayMode.AUTO.value),
-        ConfigValueOption(AutoplayMode.SIMILAR.value, disabled=not similar_available),
-        ConfigValueOption(AutoplayMode.LIBRARY.value),
-        ConfigValueOption(AutoplayMode.PLAYLIST.value),
-        ConfigValueOption(
-            AutoplayMode.SIMILAR_ARTISTS.value, disabled=not similar_artists_available
-        ),
+        ConfigValueOption(AutoplayMode.AUTO),
+        ConfigValueOption(AutoplayMode.SIMILAR, disabled=not similar_available),
+        ConfigValueOption(AutoplayMode.LIBRARY),
+        ConfigValueOption(AutoplayMode.PLAYLIST),
+        ConfigValueOption(AutoplayMode.SIMILAR_ARTISTS, disabled=not similar_artists_available),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
@@ -423,7 +396,7 @@ def _autoplay_entries(
             default_value=None,
             required=False,
             depends_on=CONF_AUTOPLAY_MODE,
-            depends_on_value=AutoplayMode.PLAYLIST.value,
+            depends_on_value=AutoplayMode.PLAYLIST,
             category=CATEGORY_AUTOPLAY,
         ),
     ]
@@ -431,17 +404,16 @@ def _autoplay_entries(
 
 
 def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigEntry]:
-    """Crossfade entries: the global on/off default, mode select and global-only duration."""
-    smart_fades_available = mass.streams.smart_fades_available
+    """Crossfade entries: the global on/off default, mode and style, and global-only duration."""
     mode_options = [
-        ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE.value),
-        ConfigValueOption(CrossfadeMode.SMART_CROSSFADE.value, disabled=not smart_fades_available),
+        ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE),
+        ConfigValueOption(CrossfadeMode.SMART_CROSSFADE),
     ]
     if per_queue:
         mode_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
     global_default = (
         CrossfadeMode.SMART_CROSSFADE.value
-        if smart_fades_available
+        if mass.streams.smart_fades_use_analysis
         else CrossfadeMode.STANDARD_CROSSFADE.value
     )
     entries: list[ConfigEntry] = []
@@ -466,6 +438,26 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
             requires_reload=per_queue,
         ),
     ]
+    if mass.streams.smart_fades_use_analysis:
+        # without the analysis a smart crossfade has one style only
+        style_options = [
+            ConfigValueOption(SmartCrossfadeStyle.AUTOMATIC),
+            ConfigValueOption(SmartCrossfadeStyle.RADIO),
+        ]
+        if per_queue:
+            style_options.append(ConfigValueOption(CONF_VALUE_GLOBAL))
+        entries.append(
+            ConfigEntry(
+                key=CONF_SMART_CROSSFADE_STYLE,
+                type=ConfigEntryType.STRING,
+                options=style_options,
+                default_value=CONF_VALUE_GLOBAL if per_queue else SmartCrossfadeStyle.AUTOMATIC,
+                category=CATEGORY_CROSSFADE,
+                depends_on=CONF_CROSSFADE_MODE,
+                # a queue that follows the global mode can have a style of its own
+                depends_on_value_not=CrossfadeMode.STANDARD_CROSSFADE,
+            )
+        )
     if not per_queue:
         # a numeric range can't carry a "global" option, so the duration is global-only
         entries.append(CONF_ENTRY_CROSSFADE_DURATION)

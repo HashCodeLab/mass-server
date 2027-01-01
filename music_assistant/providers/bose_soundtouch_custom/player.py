@@ -54,7 +54,6 @@ from music_assistant_models.player import (
 )
 
 from music_assistant.constants import (
-    CONF_ENTRY_FLOW_MODE,
     PlaybackQuality,
     create_sample_rates_config_entry,
 )
@@ -550,7 +549,6 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
         """Return the config entries of the speaker."""
         entries = [
             *await super().get_config_entries(),
-            CONF_ENTRY_FLOW_MODE,
             create_sample_rates_config_entry(max_sample_rate=48000, max_bit_depth=16),
             *self._preset_search_config_entries(),
             *self._preset_config_entries(),
@@ -1100,10 +1098,9 @@ class BoseSoundTouchCustomPlayer(PlayerProtocol):
             # no mapping: the speaker plays its own preset
             return
         self.logger.info("Preset %s pressed on %s, playing %s", preset_id, self.display_name, uri)
+        queue_id = self.mass.player_queues.queue_id_for(player.synced_to or player.player_id)
         try:
-            await self.mass.player_queues.play_media(
-                queue_id=player.synced_to or player.player_id, media=uri
-            )
+            await self.mass.player_queues.play_media(queue_id=queue_id, media=uri)
         except MusicAssistantError as err:
             self.logger.error("Unable to play preset %s (%s): %s", preset_id, uri, err)
 

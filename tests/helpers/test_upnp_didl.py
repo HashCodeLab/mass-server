@@ -19,6 +19,28 @@ def _seeked_track() -> PlayerMedia:
     )
 
 
+@pytest.mark.parametrize("duration", [198, None], ids=["track", "stream"])
+def test_text_goes_out_as_plain_characters(duration: int | None) -> None:
+    """Some renderers cut a numeric character reference down to one byte, so none is sent."""
+    media = PlayerMedia(
+        uri="library://track/1",
+        title="Grüße & 高中正義",
+        artist="Björk",
+        album="Öl",
+        duration=duration,
+        queue_item_id="q2",
+    )
+
+    didl = create_didl_metadata(media, f"{_BASE_URL}/single/session1/queue1/q2/player1.flac")
+
+    assert "<dc:title>Grüße &amp; 高中正義</dc:title>" in didl
+    assert "&#" not in didl
+    if duration:
+        assert "<dc:creator>Björk</dc:creator>" in didl
+        assert "<upnp:artist>Björk</upnp:artist>" in didl
+        assert "<upnp:album>Öl</upnp:album>" in didl
+
+
 @pytest.mark.parametrize(
     ("url", "duration"),
     [
@@ -41,6 +63,20 @@ def test_a_track_played_from_its_start_gets_its_duration() -> None:
     didl = create_didl_metadata(media, f"{_BASE_URL}/single/session1/queue1/q2/player1.flac")
 
     assert '<res duration="00:03:18"' in didl
+
+
+@pytest.mark.parametrize(
+    ("duration", "told"), [(198, "00:03:18"), (198.0, "00:03:18"), (198.6, "00:03:19")]
+)
+def test_a_duration_is_told_in_whole_seconds(duration: float, told: str) -> None:
+    """A whole duration reads as before, one with a fraction as the nearest second."""
+    media = PlayerMedia(
+        uri="library://track/1", title="Buena", duration=duration, queue_item_id="q2"
+    )
+
+    didl = create_didl_metadata(media, f"{_BASE_URL}/single/session1/queue1/q2/player1.flac")
+
+    assert f'<res duration="{told}"' in didl
 
 
 @pytest.mark.parametrize(("served_as_file", "flag"), [(True, "01"), (False, "00")])

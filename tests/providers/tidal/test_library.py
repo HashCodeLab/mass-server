@@ -89,6 +89,39 @@ async def test_get_tracks(library_manager: TidalLibraryManager, provider_mock: M
     assert provider_mock.note_replaced_track.call_count == 20
 
 
+@pytest.mark.parametrize(
+    ("fixture", "resource_type", "method"),
+    [("lib_albums.json", "albums", "get_albums"), ("lib_tracks.json", "tracks", "get_tracks")],
+)
+async def test_sync_reads_genres(
+    library_manager: TidalLibraryManager,
+    provider_mock: Mock,
+    fixture: str,
+    resource_type: str,
+    method: str,
+) -> None:
+    """Test the library sync asks for genres and puts them on the items."""
+    raw = _load_raw(fixture)
+    first_id = raw["data"][0]["id"]
+    resource = next(
+        r for r in raw["included"] if r["type"] == resource_type and r["id"] == first_id
+    )
+    resource["relationships"]["genres"] = {"data": [{"id": "g1", "type": "genres"}]}
+    raw["included"].append({"id": "g1", "type": "genres", "attributes": {"genreName": "Rock"}})
+    includes: list[str] = []
+
+    async def _pages(*_a: Any, include: list[str], **_k: Any) -> Any:
+        includes.extend(include)
+        yield JsonApiDocument(raw)
+
+    provider_mock.api.paginate_jsonapi = _pages
+
+    items = [i async for i in getattr(library_manager, method)()]
+
+    assert "items.genres" in includes
+    assert items[0].metadata.genres == {"Rock"}
+
+
 async def test_get_playlists(library_manager: TidalLibraryManager, provider_mock: Mock) -> None:
     """Test library playlists include mixes and the virtual favorites playlist."""
     doc = _load_doc("lib_playlists.json")
@@ -619,6 +652,52 @@ async def test_remove_item_track_redirects_cached_stale_id(
         "DELETE",
         "userCollectionTracks/me/relationships/items",
         {"data": [{"type": "tracks", "id": "123_live"}]},
+    )
+
+
+async def test_remove_item_track_sends_cached_original_id(
+    library_manager: TidalLibraryManager, provider_mock: Mock
+) -> None:
+    """Test a replaced track is removed under both its live and original collection id."""
+    provider_mock.get_collection_original_id = AsyncMock(return_value="123_original")
+
+    assert await library_manager.remove_item("123", MediaType.TRACK) is True
+
+    provider_mock.get_collection_original_id.assert_called_once_with("123")
+    provider_mock.api.write_jsonapi.assert_called_once_with(
+        "DELETE",
+        "userCollectionTracks/me/relationships/items",
+        {"data": [{"type": "tracks", "id": "123"}, {"type": "tracks", "id": "123_original"}]},
+    )
+
+
+async def test_remove_item_track_redirects_stale_id_and_sends_its_original_id(
+    library_manager: TidalLibraryManager, provider_mock: Mock
+) -> None:
+    """Test a stale stored id is redirected to live and sent with the live id's original id."""
+    provider_mock.redirect_cached_id = AsyncMock(return_value="123_live")
+    provider_mock.get_collection_original_id = AsyncMock(return_value="123_original")
+
+    assert await library_manager.remove_item("123", MediaType.TRACK) is True
+
+    provider_mock.get_collection_original_id.assert_called_once_with("123_live")
+    provider_mock.api.write_jsonapi.assert_called_once_with(
+        "DELETE",
+        "userCollectionTracks/me/relationships/items",
+        {"data": [{"type": "tracks", "id": "123_live"}, {"type": "tracks", "id": "123_original"}]},
+    )
+
+
+async def test_remove_item_track_without_original_id_sends_one_id(
+    library_manager: TidalLibraryManager, provider_mock: Mock
+) -> None:
+    """Test a track with no cached original id is removed under its own id only."""
+    assert await library_manager.remove_item("123", MediaType.TRACK) is True
+
+    provider_mock.api.write_jsonapi.assert_called_once_with(
+        "DELETE",
+        "userCollectionTracks/me/relationships/items",
+        {"data": [{"type": "tracks", "id": "123"}]},
     )
 
 

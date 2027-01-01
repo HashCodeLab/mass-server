@@ -39,11 +39,13 @@ def _make_bridge() -> tuple[WledBridge, Mock, Mock]:
     return bridge, call_later, server.remove_client
 
 
-def _frame(timestamp_us: int, loudness: int = 40000, peak: int | None = None) -> ExtractedFrame:
+def _frame(
+    timestamp_us: int, loudness: int = 40000, peak: int | None = None, spectrum: int = 1000
+) -> ExtractedFrame:
     return ExtractedFrame(
         timestamp_us=timestamp_us,
         loudness=loudness,
-        spectrum=np.array([1000] * SPECTRUM_BINS),
+        spectrum=np.array([spectrum] * SPECTRUM_BINS),
         f_peak_freq=440,
         f_peak_amp=5000,
         peak=peak,
@@ -127,16 +129,93 @@ def test_render_only_promotes_due_frames_and_sends_packet() -> None:
     assert call_later.call_count >= 2
 
 
-def test_seek_and_stream_end_reset_state() -> None:
-    """Seeking drops queued features; ending the stream stops the loop."""
+def test_render_drops_features_once_frames_stop() -> None:
+    """A stream that stops delivering frames without ending leaves the lights at silence."""
     bridge, _, _ = _make_bridge()
-    bridge._transport = Mock()
+    transport = Mock()
+    transport.is_closing.return_value = False
+    bridge._transport = transport
+    server = cast("Any", bridge.sendspin_server)
     bridge._on_stream_start()
+    bridge._on_frame(_frame(900_000))
+    bridge._render_tick()
+    assert transport.sendto.call_args.args[0][8:16] != bytes(8)
+    # Within the limit the last values still count as current audio.
+    server.clock = SimpleNamespace(now_us=lambda: 2_500_000)
+    bridge._render_tick()
+    assert transport.sendto.call_args.args[0][8:16] != bytes(8)
+    server.clock = SimpleNamespace(now_us=lambda: 3_500_000)
+    bridge._render_tick()
+    packet = transport.sendto.call_args.args[0]
+    assert packet[8:16] == bytes(8)
+    assert packet[18:34] == bytes(16)
+    # Nothing more is sent while the lights are at silence.
+    transport.sendto.reset_mock()
+    bridge._render_tick()
+    transport.sendto.assert_not_called()
+    # Frames that come again are sent again.
+    bridge._on_frame(_frame(3_500_000))
+    bridge._render_tick()
+    assert transport.sendto.call_args.args[0][8:16] != bytes(8)
+
+
+def test_render_keeps_features_while_frames_are_queued() -> None:
+    """A gap before a queued frame is not treated as frames having stopped."""
+    bridge, _, _ = _make_bridge()
+    transport = Mock()
+    transport.is_closing.return_value = False
+    bridge._transport = transport
+    server = cast("Any", bridge.sendspin_server)
+    bridge._on_stream_start()
+    bridge._on_frame(_frame(900_000))
+    bridge._on_frame(_frame(9_000_000))
+    server.clock = SimpleNamespace(now_us=lambda: 3_500_000)
+    bridge._render_tick()
+    assert bridge._latest_loudness == 40000
+    assert len(bridge._pending_frames) == 1
+
+
+def test_spectrum_is_smoothed_after_the_first_frame() -> None:
+    """The first frame is taken as is, later frames only move the spectrum part way."""
+    bridge, _, _ = _make_bridge()
+    bridge._on_stream_start()
+    bridge._on_frame(_frame(100_000, spectrum=30000))
+    bridge._on_frame(_frame(200_000, spectrum=0))
+    bridge._drain_pending(100_000)
+    assert bridge._latest_spectrum == [30000] * SPECTRUM_BINS
+    bridge._drain_pending(200_000)
+    assert bridge._latest_spectrum is not None
+    assert 0 < bridge._latest_spectrum[0] < 30000
+
+
+def test_smoothed_spectrum_returns_to_silence() -> None:
+    """Silent frames after loud ones bring every band back to exactly zero."""
+    bridge, _, _ = _make_bridge()
+    bridge._on_stream_start()
+    bridge._on_frame(_frame(0, spectrum=65535))
+    for i in range(1, 60):
+        bridge._on_frame(_frame(i * 25_000, spectrum=0))
+    bridge._drain_pending(60 * 25_000)
+    assert bridge._latest_spectrum == [0] * SPECTRUM_BINS
+
+
+def test_seek_and_stream_end_reset_state() -> None:
+    """Seeking drops queued features and sends silence; ending the stream stops the loop."""
+    bridge, _, _ = _make_bridge()
+    transport = Mock()
+    transport.is_closing.return_value = False
+    bridge._transport = transport
+    bridge._on_stream_start()
+    bridge._on_frame(_frame(1_000_000))
     bridge._on_frame(_frame(2_000_000))
-    bridge._latest_loudness = 123
+    bridge._drain_pending(1_000_000)
     bridge._on_stream_clear()
     assert not bridge._pending_frames
-    assert bridge._latest_loudness == 0
+    assert bridge._latest_loudness is None
+    transport.sendto.assert_called_once()
+    packet = transport.sendto.call_args.args[0]
+    assert packet[8:16] == bytes(8)
+    assert packet[18:34] == bytes(16)
     bridge._on_stream_end()
     assert not bridge._is_streaming
     assert bridge._render_handle is None

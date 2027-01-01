@@ -85,6 +85,7 @@ from music_assistant.helpers.util import (
 )
 from music_assistant.models.music_provider import MusicProvider
 from music_assistant.models.recommendation_payload import RecommendationPayloadMixin
+from music_assistant.models.troubleshoot import TroubleshootProblem
 
 from .constants import UPLOAD_ALBUM_ID_PREFIX, UPLOAD_ARTIST_ID_PREFIX
 from .helpers import (
@@ -273,6 +274,17 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 advanced=True,
             ),
         )
+
+    async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
+        """Return the problems the troubleshooter of this provider offers right now."""
+        # the fast profile is experimental; a brand account always resolves streams the stable way
+        if self.config.get_value(CONF_STREAM_PROFILE) != STREAM_PROFILE_FAST or self._yt_user:
+            return []
+        return [
+            TroubleshootProblem(
+                "tracks_do_not_start", settings={CONF_STREAM_PROFILE: STREAM_PROFILE_STABLE}
+            )
+        ]
 
     async def handle_async_init(self) -> None:
         """Set up the YTMusic provider."""
@@ -768,7 +780,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             if int(episode_obj.get("progressPercentage") or 0) >= 100:
                 # the episode page only shows a rounded duration, the (cached) video details the exact one
                 duration = (await self.get_track(video_id)).duration
-                return True, duration * 1000, None
+                return True, round(duration * 1000), None
             start_seconds = await get_episode_start_seconds(
                 video_id, headers=self._headers, user=self._yt_user
             )
@@ -1058,6 +1070,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
                 item_id=f"{self.instance_id}_mixed_for_you",
                 provider=self.instance_id,
                 icon="mdi:shuffle-variant",
+                enabled_by_default=True,
             )
         )
         return rows
@@ -1082,11 +1095,16 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             # building model objects from the raw payload is CPU-bound; run off the event loop
             folders: list[RecommendationFolder] = []
             for section in recommendations:
+                if not section.get("title"):
+                    # an untitled home section has no name or id to show it under
+                    self.logger.debug("Skipping untitled home section: %s", section)
+                    continue
                 folder = RecommendationFolder(
                     name=section["title"],
                     item_id=f"{self.instance_id}_{section['title']}",
                     provider=self.instance_id,
                     icon=determine_recommendation_icon(section["title"]),
+                    enabled_by_default=False,
                 )
                 for recommended_item in section.get("contents", []):
                     if not recommended_item:
@@ -1307,13 +1325,16 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             favorite=_favorite_from_like_status(album_obj),
         )
         if album_obj.get("year") and album_obj["year"].isdigit():
-            album.year = album_obj["year"]
+            album.year = int(album_obj["year"])
         if "thumbnails" in album_obj:
             album.metadata.images = UniqueList(self._parse_thumbnails(album_obj["thumbnails"]))
         if description := album_obj.get("description"):
             album.metadata.description = unquote(description)
         if "isExplicit" in album_obj:
-            album.metadata.explicit = album_obj["isExplicit"]
+            # the page of an explicit album flags only its tracks
+            album.metadata.explicit = album_obj["isExplicit"] or any(
+                track.get("isExplicit") for track in album_obj.get("tracks") or ()
+            )
         if album_artists := album_obj.get("artists"):
             album.artists = UniqueList(
                 [
@@ -1557,7 +1578,8 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             "skip": ["translated_subs", "dash"],
             "player_client": ["web_music"],
         }
-        # Login checks and brand accounts need the webpage and config that fast skips.
+        # Login checks and brand accounts need the webpage that fast skips.
+        # Fast keeps the client config, without it yt-dlp gets web_music formats without a URL.
         # Premium web_music formats stream without a GVS PO token; missing_pot keeps them.
         if (
             self.config.get_value(CONF_STREAM_PROFILE) == STREAM_PROFILE_FAST
@@ -1565,7 +1587,7 @@ class YoutubeMusicProvider(RecommendationPayloadMixin, MusicProvider):
             and self._yt_user is None
         ):
             youtube_args |= {
-                "player_skip": ["webpage", "configs", "initial_data"],
+                "player_skip": ["webpage", "initial_data"],
                 "fetch_pot": ["never"],
                 "formats": ["missing_pot"],
             }

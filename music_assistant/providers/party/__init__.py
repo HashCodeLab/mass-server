@@ -40,7 +40,11 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers import guest_access
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
-from music_assistant.helpers.shared_playback import SharedPlaybackMode, SharedPlaybackSession
+from music_assistant.helpers.shared_playback import (
+    SharedPlaybackMode,
+    SharedPlaybackSession,
+    check_listen_in_access,
+)
 from music_assistant.models.plugin import PluginProvider
 
 if TYPE_CHECKING:
@@ -176,10 +180,10 @@ class PartyPlugin(PluginProvider):
                 key=CONF_PARTY_MODE,
                 type=ConfigEntryType.STRING,
                 required=True,
-                default_value=SharedPlaybackMode.VENUE.value,
+                default_value=SharedPlaybackMode.VENUE,
                 options=[
-                    ConfigValueOption(SharedPlaybackMode.VENUE.value),
-                    ConfigValueOption(SharedPlaybackMode.REMOTE.value),
+                    ConfigValueOption(SharedPlaybackMode.VENUE),
+                    ConfigValueOption(SharedPlaybackMode.REMOTE),
                 ],
             ),
             ConfigEntry(
@@ -188,7 +192,7 @@ class PartyPlugin(PluginProvider):
                 required=False,
                 default_value=CONF_PARTY_PLAYER_AUTO,
                 depends_on=CONF_PARTY_MODE,
-                depends_on_value=SharedPlaybackMode.VENUE.value,
+                depends_on_value=SharedPlaybackMode.VENUE,
                 options=[
                     ConfigValueOption(CONF_PARTY_PLAYER_AUTO),
                     *[
@@ -429,7 +433,7 @@ class PartyPlugin(PluginProvider):
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/player", self.get_party_player, required_scope=Scope.PLAYERS_READ
+                "party/player", self.get_party_player_for_api, required_scope=Scope.PLAYERS_READ
             )
         )
         self._unregister_handles.append(
@@ -437,37 +441,38 @@ class PartyPlugin(PluginProvider):
                 "party/config", self.get_party_config, required_scope=Scope.PROVIDERS_READ
             )
         )
-        # Guest action commands - these are called by the guest frontend
+        # Guest action commands - these are called by the guest frontend. Guests hold no
+        # control scope, the handlers check guest access and the feature toggles.
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/add_to_queue", self.add_to_queue, required_scope=Scope.QUEUES_CONTROL
+                "party/add_to_queue", self.add_to_queue, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/boost_queue_item", self.boost_queue_item, required_scope=Scope.QUEUES_CONTROL
+                "party/boost_queue_item", self.boost_queue_item, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/skip", self.skip_current, required_scope=Scope.QUEUES_CONTROL
+                "party/skip", self.skip_current, required_scope=Scope.QUEUES_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/listen_in", self.listen_in, required_scope=Scope.PLAYERS_CONTROL
+                "party/listen_in", self.listen_in, required_scope=Scope.PLAYERS_READ
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
                 "party/stop_listen_in",
                 self.stop_listen_in,
-                required_scope=Scope.PLAYERS_CONTROL,
+                required_scope=Scope.PLAYERS_READ,
             )
         )
         self._unregister_handles.append(
             self.mass.register_api_command(
-                "party/can_listen_in", self.can_listen_in, required_scope=Scope.PLAYERS_CONTROL
+                "party/can_listen_in", self.can_listen_in, required_scope=Scope.PLAYERS_READ
             )
         )
 
@@ -558,7 +563,7 @@ class PartyPlugin(PluginProvider):
             return session.queue_id if session else None
 
         if player_id := self._configured_player_id():
-            return player_id
+            return self.mass.player_queues.queue_id_for(player_id)
 
         # Auto-select: prefer playing queue, then paused, then any active queue
         best_queue: str | None = None
@@ -575,6 +580,16 @@ class PartyPlugin(PluginProvider):
                 best_queue = queue.queue_id
                 best_priority = 0
         return best_queue
+
+    async def get_party_player_for_api(self) -> str | None:
+        """
+        Get the party player the way an API client names it.
+
+        :returns: The id of the player whose queue the party plays on, or None if no player
+            is available.
+        """
+        queue_id = await self.get_party_player()
+        return self.mass.player_queues.player_id_for(queue_id) if queue_id else None
 
     async def get_party_config(self) -> PartyConfig:
         """
@@ -649,7 +664,9 @@ class PartyPlugin(PluginProvider):
 
         queue = self.mass.player_queues.get(queue_id)
         if not queue:
-            raise InvalidDataError(f"Queue not found: {queue_id}")
+            raise InvalidDataError(
+                f"Queue not found: {self.mass.player_queues.player_id_for(queue_id)}"
+            )
 
         # Handle different scenarios based on queue state and boost mode
         started_playback = False
@@ -664,9 +681,10 @@ class PartyPlugin(PluginProvider):
             # Queue is not playing — resolve the item, insert, and start playback.
             # Hold the lock so concurrent guests don't both start playback.
             async with self._queue_lock:
+                queue_items = self.mass.player_queues.queue_data(queue_id).items
                 if self.config.get_value(
                     CONF_PREVENT_DUPLICATE_TRACKS
-                ) and self._queue_contains_uri(self.mass.player_queues.items(queue_id), uri):
+                ) and self._queue_contains_uri(queue_items, uri):
                     raise InvalidDataError("This track is already in the queue")
                 media_item = await self.mass.music.get_item_by_uri(uri)
                 if not media_item or media_item.media_type not in (
@@ -704,7 +722,7 @@ class PartyPlugin(PluginProvider):
 
         return {
             "success": True,
-            "queue_id": queue_id,
+            "queue_id": self.mass.player_queues.player_id_for(queue_id),
             "boosted": boost,
             "started_playback": started_playback,
         }
@@ -730,23 +748,18 @@ class PartyPlugin(PluginProvider):
 
         queue = self.mass.player_queues.get(queue_id)
         if not queue:
-            raise InvalidDataError(f"Queue not found: {queue_id}")
+            raise InvalidDataError(
+                f"Queue not found: {self.mass.player_queues.player_id_for(queue_id)}"
+            )
 
         started_playback = False
 
         async with self._queue_lock:
-            queue_items = self.mass.player_queues.items(queue_id)
-
-            # Find the item by queue_item_id
-            item_index = None
-            for i, item in enumerate(queue_items):
-                if item.queue_item_id == queue_item_id:
-                    item_index = i
-                    break
-
+            item_index = self.mass.player_queues.index_by_id(queue_id, queue_item_id)
             if item_index is None:
                 raise InvalidDataError(f"Queue item {queue_item_id} not found")
 
+            queue_items = self.mass.player_queues.queue_data(queue_id).items
             if queue_items[item_index].extra_attributes.get(ATTR_PARTY_BOOSTED):
                 raise InvalidDataError("This item is already boosted")
 
@@ -803,9 +816,159 @@ class PartyPlugin(PluginProvider):
 
         return {
             "success": True,
-            "queue_id": queue_id,
+            "queue_id": self.mass.player_queues.player_id_for(queue_id),
             "started_playback": started_playback,
         }
+
+    async def skip_current(self, queue_item_id: str | None = None) -> dict[str, Any]:
+        """
+        Vote to skip the currently playing track.
+
+        The track is skipped once the configured number of distinct guests voted for it.
+        A guest voting twice on the same track is not counted again. A vote for a track
+        that is no longer playing is not counted.
+
+        :param queue_item_id: The queue item the guest voted on, as shown to the guest.
+            When left out, the vote is for the track playing when the vote arrives.
+        :returns: Result dict with success status, whether the track was skipped,
+            whether this vote was counted, whether the track changed before the vote
+            was counted and the current vote tally.
+        """
+        # Check if guest access and skip are enabled
+        if not self.config.get_value(CONF_ENABLE_GUEST_ACCESS):
+            raise InvalidDataError("Party guest access is disabled")
+        if not self.config.get_value(CONF_ENABLE_SKIP_SONG):
+            raise InvalidDataError("Skip song feature is disabled")
+
+        # Get the party queue
+        queue_id = await self.get_party_player()
+        if not queue_id:
+            raise InvalidDataError("Could not get player queue")
+
+        # A vote counts towards skipping, so it needs the same player access as skipping
+        current_user = get_current_user()
+        player_id = self.mass.player_queues.player_id_for(queue_id)
+        if current_user and not has_player_access(
+            current_user, player_id, self.mass.players.get_player(player_id)
+        ):
+            msg = f"{current_user.username} does not have access to player {player_id}"
+            raise InsufficientPermissions(msg)
+
+        votes_required = cast("int", self.config.get_value(CONF_PARTY_SKIP_VOTES_REQUIRED))
+        # Resolve the voter first: from reading the votes until writing them there is
+        # no await, so votes that arrive at the same time cannot interleave
+        voter_id = await self._get_voter_id()
+
+        current_item = self._get_playing_item(queue_id)
+        if queue_item_id and current_item.queue_item_id != queue_item_id:
+            # e.g. a vote that arrives after earlier votes already skipped the track
+            self.logger.info(
+                "Guest vote to skip not counted, the track changed on queue %s", queue_id
+            )
+            return {
+                "success": True,
+                "queue_id": player_id,
+                "skipped": False,
+                "vote_counted": False,
+                "song_changed": True,
+                "votes": 0,
+                "votes_required": votes_required,
+            }
+
+        # The votes live on the queue item, so they end with it
+        voters = self._get_skip_voters(current_item)
+        vote_counted = voter_id not in voters
+        if vote_counted:
+            voters.append(voter_id)
+        votes = len(voters)
+        skipped = votes >= votes_required
+
+        if skipped:
+            # Drop the votes before skipping, so a vote arriving meanwhile starts over
+            current_item.extra_attributes.pop(ATTR_PARTY_SKIP_VOTERS, None)
+            current_item.extra_attributes.pop(ATTR_PARTY_SKIP_VOTES, None)
+            self.mass.player_queues.signal_update(queue_id, items_changed=True)
+            await self.mass.player_queues.next(queue_id)
+            self.logger.info("Guests skipped current track on queue: %s", queue_id)
+        else:
+            if vote_counted:
+                current_item.extra_attributes[ATTR_PARTY_SKIP_VOTERS] = ",".join(voters)
+                current_item.extra_attributes[ATTR_PARTY_SKIP_VOTES] = votes
+                self.mass.player_queues.signal_update(queue_id, items_changed=True)
+            self.logger.info(
+                "Guest voted to skip current track on queue %s (%d/%d)",
+                queue_id,
+                votes,
+                votes_required,
+            )
+
+        return {
+            "success": True,
+            "queue_id": player_id,
+            "skipped": skipped,
+            "vote_counted": vote_counted,
+            "song_changed": False,
+            "votes": votes,
+            "votes_required": votes_required,
+        }
+
+    async def listen_in(self, web_player_id: str) -> dict[str, Any]:
+        """
+        Attach a guest's web player to the party audio.
+
+        :param web_player_id: The player_id of the guest's web player.
+        :returns: Result dict with success status and the party queue ID.
+        :raises InsufficientPermissions: if the current user may not use the web player.
+        """
+        if not self.config.get_value(CONF_ENABLE_GUEST_ACCESS):
+            raise InvalidDataError("Party guest access is disabled")
+        check_listen_in_access(self.mass, web_player_id)
+
+        # hold the session lock across resolving and joining the session so a
+        # guest can never be attached to a session that is being torn down
+        async with self._session_lock:
+            session = await self._get_or_create_session_locked()
+            if not session:
+                raise InvalidDataError("Listen-in is not available for this party")
+            await session.add_guest_listener(web_player_id)
+            queue_id = session.queue_id
+
+        self.logger.info("Guest player %s is now listening in", web_player_id)
+        return {
+            "success": True,
+            "queue_id": self.mass.player_queues.player_id_for(queue_id),
+        }
+
+    async def stop_listen_in(self, web_player_id: str) -> dict[str, Any]:
+        """
+        Detach a guest's web player from the party audio.
+
+        :param web_player_id: The player_id of the guest's web player.
+        :returns: Result dict with success status.
+        :raises InsufficientPermissions: if the current user may not use the web player.
+        """
+        check_listen_in_access(self.mass, web_player_id)
+        async with self._session_lock:
+            if self._session is not None:
+                await self._session.remove_guest_listener(web_player_id)
+
+        self.logger.info("Guest player %s stopped listening in", web_player_id)
+        return {"success": True}
+
+    async def can_listen_in(self, web_player_id: str) -> bool:
+        """
+        Return whether the given guest web player can listen in on the party audio.
+
+        :param web_player_id: The player_id of the guest's web player.
+        """
+        if not self.config.get_value(CONF_ENABLE_GUEST_ACCESS):
+            return False
+
+        async with self._session_lock:
+            session = await self._get_or_create_session_locked()
+            return session is not None and session.can_listen_in(web_player_id)
+
+    # ==================== Helper Methods ====================
 
     async def _add_to_priority_section(
         self, queue_id: str, uri: str, extra_attributes: dict[str, Any]
@@ -848,8 +1011,9 @@ class PartyPlugin(PluginProvider):
         # Hold the lock while reading queue state, calculating the insert index,
         # and loading the item so concurrent guest requests don't interleave.
         async with self._queue_lock:
-            queue = self.mass.player_queues.get(queue_id)
-            queue_items = self.mass.player_queues.items(queue_id)
+            queue_data = self.mass.player_queues.queue_data(queue_id)
+            queue = queue_data.queue
+            queue_items = queue_data.items
             if self.config.get_value(CONF_PREVENT_DUPLICATE_TRACKS) and self._queue_contains_uri(
                 queue_items, uri
             ):
@@ -857,11 +1021,11 @@ class PartyPlugin(PluginProvider):
 
             # Use index_in_buffer when playing to avoid inserting before an already-buffered
             # track, which would cause the newly added song to be skipped
-            if queue and queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
+            if queue.state in (PlaybackState.PLAYING, PlaybackState.PAUSED):
                 boundary_index = self.mass.player_queues.committed_index(queue_id)
                 current_index = boundary_index if boundary_index is not None else 0
             else:
-                current_index = queue.current_index or 0 if queue else 0
+                current_index = queue.current_index or 0
 
             insert_index = self._find_section_end(queue_items, current_index, section_attribute)
 
@@ -906,155 +1070,6 @@ class PartyPlugin(PluginProvider):
                 break
 
         return section_end
-
-    async def skip_current(self, queue_item_id: str | None = None) -> dict[str, Any]:
-        """
-        Vote to skip the currently playing track.
-
-        The track is skipped once the configured number of distinct guests voted for it.
-        A guest voting twice on the same track is not counted again. A vote for a track
-        that is no longer playing is not counted.
-
-        :param queue_item_id: The queue item the guest voted on, as shown to the guest.
-            When left out, the vote is for the track playing when the vote arrives.
-        :returns: Result dict with success status, whether the track was skipped,
-            whether this vote was counted, whether the track changed before the vote
-            was counted and the current vote tally.
-        """
-        # Check if guest access and skip are enabled
-        if not self.config.get_value(CONF_ENABLE_GUEST_ACCESS):
-            raise InvalidDataError("Party guest access is disabled")
-        if not self.config.get_value(CONF_ENABLE_SKIP_SONG):
-            raise InvalidDataError("Skip song feature is disabled")
-
-        # Get the party queue
-        queue_id = await self.get_party_player()
-        if not queue_id:
-            raise InvalidDataError("Could not get player queue")
-
-        # A vote counts towards skipping, so it needs the same player access as skipping
-        current_user = get_current_user()
-        if current_user and not has_player_access(
-            current_user, queue_id, self.mass.players.get_player(queue_id)
-        ):
-            msg = f"{current_user.username} does not have access to player {queue_id}"
-            raise InsufficientPermissions(msg)
-
-        votes_required = cast("int", self.config.get_value(CONF_PARTY_SKIP_VOTES_REQUIRED))
-        # Resolve the voter first: from reading the votes until writing them there is
-        # no await, so votes that arrive at the same time cannot interleave
-        voter_id = await self._get_voter_id()
-
-        current_item = self._get_playing_item(queue_id)
-        if queue_item_id and current_item.queue_item_id != queue_item_id:
-            # e.g. a vote that arrives after earlier votes already skipped the track
-            self.logger.info(
-                "Guest vote to skip not counted, the track changed on queue %s", queue_id
-            )
-            return {
-                "success": True,
-                "queue_id": queue_id,
-                "skipped": False,
-                "vote_counted": False,
-                "song_changed": True,
-                "votes": 0,
-                "votes_required": votes_required,
-            }
-
-        # The votes live on the queue item, so they end with it
-        voters = self._get_skip_voters(current_item)
-        vote_counted = voter_id not in voters
-        if vote_counted:
-            voters.append(voter_id)
-        votes = len(voters)
-        skipped = votes >= votes_required
-
-        if skipped:
-            # Drop the votes before skipping, so a vote arriving meanwhile starts over
-            current_item.extra_attributes.pop(ATTR_PARTY_SKIP_VOTERS, None)
-            current_item.extra_attributes.pop(ATTR_PARTY_SKIP_VOTES, None)
-            self.mass.player_queues.signal_update(queue_id, items_changed=True)
-            await self.mass.player_queues.next(queue_id)
-            self.logger.info("Guests skipped current track on queue: %s", queue_id)
-        else:
-            if vote_counted:
-                current_item.extra_attributes[ATTR_PARTY_SKIP_VOTERS] = ",".join(voters)
-                current_item.extra_attributes[ATTR_PARTY_SKIP_VOTES] = votes
-                self.mass.player_queues.signal_update(queue_id, items_changed=True)
-            self.logger.info(
-                "Guest voted to skip current track on queue %s (%d/%d)",
-                queue_id,
-                votes,
-                votes_required,
-            )
-
-        return {
-            "success": True,
-            "queue_id": queue_id,
-            "skipped": skipped,
-            "vote_counted": vote_counted,
-            "song_changed": False,
-            "votes": votes,
-            "votes_required": votes_required,
-        }
-
-    async def listen_in(self, web_player_id: str) -> dict[str, Any]:
-        """
-        Attach a guest's web player to the party audio.
-
-        :param web_player_id: The player_id of the guest's web player.
-        :returns: Result dict with success status and the party queue ID.
-        :raises InsufficientPermissions: if the current user may not use the web player.
-        """
-        if not self.config.get_value(CONF_ENABLE_GUEST_ACCESS):
-            raise InvalidDataError("Party guest access is disabled")
-        self.mass.players.check_player_access(web_player_id)
-
-        # hold the session lock across resolving and joining the session so a
-        # guest can never be attached to a session that is being torn down
-        async with self._session_lock:
-            session = await self._get_or_create_session_locked()
-            if not session:
-                raise InvalidDataError("Listen-in is not available for this party")
-            await session.add_guest_listener(web_player_id)
-            queue_id = session.queue_id
-
-        self.logger.info("Guest player %s is now listening in", web_player_id)
-        return {
-            "success": True,
-            "queue_id": queue_id,
-        }
-
-    async def stop_listen_in(self, web_player_id: str) -> dict[str, Any]:
-        """
-        Detach a guest's web player from the party audio.
-
-        :param web_player_id: The player_id of the guest's web player.
-        :returns: Result dict with success status.
-        :raises InsufficientPermissions: if the current user may not use the web player.
-        """
-        self.mass.players.check_player_access(web_player_id)
-        async with self._session_lock:
-            if self._session is not None:
-                await self._session.remove_guest_listener(web_player_id)
-
-        self.logger.info("Guest player %s stopped listening in", web_player_id)
-        return {"success": True}
-
-    async def can_listen_in(self, web_player_id: str) -> bool:
-        """
-        Return whether the given guest web player can listen in on the party audio.
-
-        :param web_player_id: The player_id of the guest's web player.
-        """
-        if not self.config.get_value(CONF_ENABLE_GUEST_ACCESS):
-            return False
-
-        async with self._session_lock:
-            session = await self._get_or_create_session_locked()
-            return session is not None and session.can_listen_in(web_player_id)
-
-    # ==================== Helper Methods ====================
 
     async def _get_session(self) -> SharedPlaybackSession | None:
         """
@@ -1132,7 +1147,9 @@ class PartyPlugin(PluginProvider):
         """
         queue = self.mass.player_queues.get(queue_id)
         if not queue:
-            raise InvalidDataError(f"Queue not found: {queue_id}")
+            raise InvalidDataError(
+                f"Queue not found: {self.mass.player_queues.player_id_for(queue_id)}"
+            )
         if queue.state != PlaybackState.PLAYING or not queue.current_item:
             raise InvalidDataError("Nothing is currently playing")
         return queue.current_item

@@ -25,6 +25,7 @@ from music_assistant.providers.music_quiz.quiz_types.guess_the_song import (
     _track_to_candidate,
 )
 from music_assistant.providers.music_quiz.suggestions import SuggestionCandidate
+from tests.common import use_ai_controller
 
 CORRECT_LABEL = "Daft Punk - Around the World"
 
@@ -101,6 +102,7 @@ def _quiz_type(
     mass.music.recency.snapshot = AsyncMock(return_value=RecencySnapshot(now=0))
     mass.metadata.get_image_url_for_item = AsyncMock(return_value=None)
     mass.get_providers_supporting_feature = MagicMock(return_value=[])
+    use_ai_controller(mass)
     config = MusicQuizConfig(
         suggestion_count=suggestion_count,
         source_uris=["prov://playlist/1"],
@@ -196,11 +198,11 @@ async def test_source_selection_prefers_tracks_not_played_recently() -> None:
 
 
 @pytest.mark.asyncio
-async def test_normal_difficulty_prefers_search_before_source_pool() -> None:
-    """Normal difficulty keeps catalog results ahead of the source-pool fallback."""
+async def test_normal_difficulty_prefers_same_artist_search_before_source_pool() -> None:
+    """Normal difficulty offers same-artist search hits, then the source pool, then other hits."""
     quiz_type, mass = _quiz_type("normal", use_ai=True)
     mass.music.search.return_value = SimpleNamespace(
-        tracks=[_track("s1", "One More Time", "Daft Punk"), _track("s2", "Genesis", "Justice")]
+        tracks=[_track("s2", "Genesis", "Justice"), _track("s1", "One More Time", "Daft Punk")]
     )
     correct_track, correct = _correct()
     quiz_type._source_track_pool = _pool([correct_track, _track("pool", "Lisztomania", "Phoenix")])
@@ -209,11 +211,54 @@ async def test_normal_difficulty_prefers_search_before_source_pool() -> None:
 
     assert [item.label for item in result] == [
         "Daft Punk - One More Time",
-        "Justice - Genesis",
         "Phoenix - Lisztomania",
+        "Justice - Genesis",
     ]
     mass.music.tracks.similar_tracks.assert_not_awaited()
     mass.get_providers_supporting_feature.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_normal_round_prefers_source_pool_over_unrelated_search_padding() -> None:
+    """Fill wrong answers from the sources when search only offers versions and unrelated hits."""
+    quiz_type, mass = _quiz_type()
+    correct_track = _track("c1", "Where The Streets Have No Name", "U2")
+    pool_tracks = [
+        _track("p1", "Don't You (Forget About Me)", "Simple Minds"),
+        _track("p2", "Everybody Wants to Rule the World", "Tears for Fears"),
+        _track("p3", "Every Breath You Take", "The Police"),
+        _track("p4", "Take On Me", "a-ha"),
+    ]
+    quiz_type._source_track_pool = _pool([correct_track, *pool_tracks])
+    mass.music.search.return_value = SimpleNamespace(
+        tracks=[
+            correct_track,
+            _track("v1", "Where The Streets Have No Name - Remastered 2007", "U2"),
+            _track("v2", "Where The Streets Have No Name (Live)", "U2"),
+            _track(
+                "cover",
+                "Where The Streets Have No Name (I Can't Take My Eyes Off You)",
+                "Pet Shop Boys",
+            ),
+            _track("pad1", "Кольорова", "Скрябін"),
+            _track("pad2", "Спи собі сама", "Скрябін"),  # noqa: RUF001
+            _track("pad3", "Листівки", "Electrobirds"),
+        ]
+    )
+
+    with patch(
+        "music_assistant.providers.music_quiz.quiz_types.guess_the_song.secrets.choice",
+        return_value=correct_track,
+    ):
+        game_round = await quiz_type.prepare_round(0, [])
+
+    assert isinstance(game_round.answer_state, MultipleChoiceRoundState)
+    suggestions = game_round.answer_state.suggestions
+    assert game_round.answer_label == "U2 - Where The Streets Have No Name"
+    assert len(suggestions) == 4
+    assert {item.uri for item in suggestions if not item.is_correct} <= {
+        track.uri for track in pool_tracks
+    }
 
 
 @pytest.mark.asyncio
@@ -238,7 +283,7 @@ async def test_hard_difficulty_prefers_similar_tracks() -> None:
         "Justice - D.A.N.C.E.",
         "Air - Sexy Boy",
     ]
-    assert labels[-2:] == ["Someone - Fallback", "Phoenix - Lisztomania"]
+    assert labels[-2:] == ["Phoenix - Lisztomania", "Someone - Fallback"]
     mass.music.tracks.similar_tracks.assert_awaited_once()
 
 
@@ -619,7 +664,7 @@ async def test_hard_ai_timeout_falls_back_to_real_catalog() -> None:
     mass.music.tracks.similar_tracks.return_value = real_tracks
     provider = _ai_provider()
 
-    async def _stall(_prompt: str) -> str:
+    async def _stall(_prompt: str, **_kwargs: object) -> str:
         await asyncio.sleep(1)
         return ""
 

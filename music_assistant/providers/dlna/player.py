@@ -2,9 +2,11 @@
 
 import asyncio
 import functools
+import math
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Concatenate
 from urllib.parse import urljoin, urlparse
@@ -20,11 +22,18 @@ from music_assistant_models.errors import PlayerUnavailableError
 from music_assistant_models.player import PlayerSource
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL, PlaybackQuality
-from music_assistant.helpers.upnp import create_didl_metadata
+from music_assistant.helpers.upnp import create_didl_metadata, get_sonos_zone
 from music_assistant.models.player import DeviceInfo, Player
-from music_assistant.models.player_protocol import PlayerProtocol
+from music_assistant.models.player_protocol import PlaybackQuirk, PlayerProtocol
 
-from .constants import COMMAND_REFRESH_DELAYS, PLAYER_CONFIG_ENTRIES
+from .constants import (
+    COMMAND_REFRESH_DELAYS,
+    CONF_FULL_TRACK_INFO_IN_TITLE,
+    FILE_START_CHECK_INTERVAL,
+    FILE_START_CHECK_TIMEOUT,
+    MEDIA_START_TIMEOUT,
+    PLAYER_CONFIG_ENTRIES,
+)
 
 if TYPE_CHECKING:
     from async_upnp_client.client import UpnpDevice, UpnpService, UpnpStateVariable
@@ -32,6 +41,23 @@ if TYPE_CHECKING:
     from music_assistant_models.player import PlayerMedia
 
     from .provider import DLNAPlayerProvider
+
+
+def udn_identifiers(udn: str) -> list[tuple[IdentifierType, str]]:
+    """
+    Return the identifiers a renderer reports for matching with other protocols.
+
+    :param udn: The UDN of the renderer, with or without its "uuid:" prefix.
+    """
+    uuid_value = udn[5:] if udn.lower().startswith("uuid:") else udn
+    # the UDN of a Sonos renderer is the UUID of its Sonos player plus "_MR"
+    uuid_value = uuid_value.removesuffix("_MR")
+    identifiers = [(IdentifierType.UUID, uuid_value)]
+    # a Sonos Amp or soundbar with a headphone zone serves a renderer for that zone on
+    # the same MAC address and IP, which must not be linked to the speaker itself
+    if zone := get_sonos_zone(uuid_value):
+        identifiers.append((IdentifierType.ZONE, zone))
+    return identifiers
 
 
 def catch_request_errors[DLNAPlayerT: "DLNAPlayer", **P, R](
@@ -76,6 +102,8 @@ class DLNAPlayer(PlayerProtocol):
 
     # no vendor has native DLNA support in MA
     _attr_role = ProtocolRole.AUDIO
+    # a renderer that starts its next track by itself plays it within this many seconds
+    _attr_end_of_item_advance_delay = 5
 
     def __init__(
         self,
@@ -99,12 +127,17 @@ class DLNAPlayer(PlayerProtocol):
         self.force_poll = False  # used, if connection is lost
 
         self._observed_playback_state: PlaybackState | None = None
+        # until when a stopped device is taken to be starting the media it was handed
+        # (infinite while it is being handed over)
+        self._start_expected_until = 0.0
         self._playing_since: float | None = None
         # the first position the device reported for this track, and whether it moved since
         self._first_position: float | None = None
         self._position_moved = False
         # a position the device was polled at before this time predates a stop or new media
         self._position_valid_from = 0.0
+        # the check of where a LinkPlay device starts the file it was just handed
+        self._file_start_check: asyncio.Task[None] | None = None
 
         # Track BOOTID in SSDP advertisements for device changes
         self.bootid: int | None = None
@@ -112,9 +145,36 @@ class DLNAPlayer(PlayerProtocol):
         self.last_command = time.time()
 
     @property
-    def fetches_files(self) -> bool:
-        """Return if the renderer is built around files."""
-        return True
+    def default_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks of the renderer in how it wants its audio delivered."""
+        quirks = {PlaybackQuirk.FETCHES_FILES}
+        if self.device is None:
+            return quirks
+        # most renderers take a file that ends early as the end of the track and play on
+        # gapless, so silence to fill it up would be a gap. A Sonos S1 speaker beeps at such a
+        # file instead, and AirScreen (which ends the name of its renderer with [DMR]) plays
+        # the track again
+        manufacturer = (self.device.manufacturer or "").lower()
+        if "sonos" in manufacturer or (self.device.name or "").endswith("[DMR]"):
+            quirks.add(PlaybackQuirk.REQUIRES_COMPLETE_FILES)
+        # a Cambridge Audio NP30 asks for a radio station or a live source as a part of a
+        # file, and only plays an answer that is one
+        if "np30" in f"{self.device.model_name} {self.device.name}".lower():
+            quirks.add(PlaybackQuirk.REQUIRES_CONTENT_RANGE)
+        # gmrender-resurrect goes on into the next track of the play before
+        if "ivo clarysse" in manufacturer:
+            quirks.add(PlaybackQuirk.KEEPS_OLD_NEXT_TRACK)
+        return quirks
+
+    @property
+    def applicable_playback_quirks(self) -> set[PlaybackQuirk]:
+        """Return the quirks that make a difference for the renderer, which a user can try."""
+        return super().applicable_playback_quirks | {PlaybackQuirk.KEEPS_OLD_NEXT_TRACK}
+
+    @property
+    def can_seek_in_file(self) -> bool:
+        """Return whether the renderer offers a seek in what it plays now."""
+        return self.device is not None and self.device.can_seek_rel_time
 
     @property
     def default_playback_quality(self) -> PlaybackQuality:
@@ -124,10 +184,28 @@ class DLNAPlayer(PlayerProtocol):
     @property
     def stops_on_pause(self) -> bool:
         """Return whether a pause stops the renderer, as its user set it to."""
+        # having the Stop action suffices: stop() gets through with stale transport actions too
         return (
             self.device is not None
-            and self.device.can_stop
+            and self.device.has_stop
             and self.get_config_value("replace_pause_with_stop", return_type=bool)
+        )
+
+    @property
+    def listed_formats(self) -> list[str]:
+        """Return the formats other than video and images that the renderer lists for HTTP."""
+        if self.device is None:
+            return []
+        # an entry reads protocol:network:format:info, such as http-get:*:audio/flac:*
+        entries = (entry.split(":", 3) for entry in self.device.sink_protocol_info)
+        return sorted(
+            {
+                parts[2]
+                for parts in entries
+                if len(parts) == 4
+                and parts[0] == "http-get"
+                and not parts[2].startswith(("video/", "image/"))
+            }
         )
 
     def set_available(self, available: bool) -> None:
@@ -193,7 +271,7 @@ class DLNAPlayer(PlayerProtocol):
         # a device reports an unknown volume as None (RenderingControl Volume/Mute unset
         # or not reported yet), which must stay unknown instead of collapsing to 0/unmuted
         volume_level = self.device.volume_level
-        self._attr_volume_level = int(volume_level * 100) if volume_level is not None else None
+        self._attr_volume_level = round(volume_level * 100) if volume_level is not None else None
         self._attr_volume_muted = self.device.is_volume_muted
         _playback_state = self._get_playback_state()
         assert _playback_state is not None  # for type checking
@@ -203,7 +281,7 @@ class DLNAPlayer(PlayerProtocol):
             self._playing_since = None
         elif prev_playback_state not in (None, PlaybackState.PLAYING):
             self._playing_since = time.time()
-        self._attr_playback_state = _playback_state
+        self._attr_playback_state = self._playback_state_to_show(_playback_state)
 
         _device_uri = self.device.current_track_uri or ""
         prev_uri = self._attr_current_media.uri if self._attr_current_media else None
@@ -279,69 +357,96 @@ class DLNAPlayer(PlayerProtocol):
     async def stop(self) -> None:
         """Send STOP command to given player."""
         assert self.device is not None  # for type checking
+        self._cancel_file_start_check()
+        self._start_expected_until = 0.0
         if self.device.can_stop:
             await self.device.async_stop()
-            return
-        # Some devices report stale/empty CurrentTransportActions while still
-        # accepting AVTransport Stop. Force-call Stop when action exists.
-        action = self.device._action("AVT", "Stop")
-        if action is not None:
-            await action.async_call(InstanceID=0)
+        else:
+            # Some devices report stale/empty CurrentTransportActions while still
+            # accepting AVTransport Stop. Force-call Stop when action exists.
+            await self._force_avt_action("Stop")
+        self._schedule_state_refresh()
 
     @catch_request_errors
     async def play(self) -> None:
         """Send PLAY command to given player."""
         assert self.device is not None  # for type checking
         await self.device.async_play()
+        self._schedule_state_refresh()
 
     @catch_request_errors
     async def play_media(self, media: PlayerMedia) -> None:
         """Handle PLAY MEDIA on given player."""
         assert self.device is not None  # for type checking
-        # always clear queue (by sending stop) first
-        if self.device.can_stop:
-            await self.stop()
-        url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
-        didl_metadata = create_didl_metadata(
-            media, url, self.mass.streams.stream_url_serves_as_file(url)
-        )
-        title = media.title or media.uri
-        # optimistically set the state here to help in case of a player
-        # that is slow or failing to report state changes.
+        self._cancel_file_start_check()
         prev_state = self._attr_playback_state
-        self.set_current_media(uri=url, clear_all=True)
-        self._first_position = None
-        self._position_moved = False
-        self._position_valid_from = time.time()
-        self._attr_playback_state = PlaybackState.PLAYING
-        self._attr_elapsed_time = 0
-        self._attr_elapsed_time_last_updated = time.time()
+        # the renderer reports the stop below (and some do so for the new media as well) at any
+        # moment until it plays
+        self._start_expected_until = math.inf
         try:
+            # always clear queue (by sending stop) first
+            if self.device.can_stop:
+                try:
+                    await self.device.async_stop()
+                except UpnpError as err:
+                    self.logger.debug("%s did not stop first: %s", self.display_name, err)
+            # not for every renderer: a HiFi Rose refuses it and then plays nothing
+            if PlaybackQuirk.KEEPS_OLD_NEXT_TRACK in self.playback_quirks:
+                await self._clear_next_media()
+            url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+            serves_as_file = self.mass.streams.stream_url_serves_as_file(url)
+            media = self._with_title_to_show(media)
+            didl_metadata = create_didl_metadata(media, url, serves_as_file)
+            title = media.title or media.uri
+            # optimistically set the state here to help in case of a player
+            # that is slow or failing to report state changes.
+            self.set_current_media(uri=url, clear_all=True)
+            self._first_position = None
+            self._position_moved = False
+            self._position_valid_from = time.time()
+            self._attr_playback_state = PlaybackState.PLAYING
+            self._attr_elapsed_time = 0
+            self._attr_elapsed_time_last_updated = time.time()
+            sent_at = time.time()
             await self.device.async_set_transport_uri(url, title, didl_metadata)
             await self.device.async_wait_for_can_play(10)
             await self.device.async_play()
         except Exception:
+            self._start_expected_until = 0.0
             self._attr_playback_state = prev_state
             raise
+        finally:
+            # stays 0 when the player was stopped in the meantime
+            self._start_expected_until = min(
+                self._start_expected_until, time.time() + MEDIA_START_TIMEOUT
+            )
+            self._schedule_state_refresh()
+        if serves_as_file and self._runs_linkplay_firmware():
+            self._file_start_check = self.mass.create_task(
+                self._check_file_start(url, title, didl_metadata, sent_at)
+            )
         self.update_state()
 
     @catch_request_errors
     async def enqueue_next_media(self, media: PlayerMedia) -> None:
         """Handle enqueuing of the next queue item on the player."""
         assert self.device is not None  # for type checking
+        if (check := self._file_start_check) is not None and not check.done():
+            # a second handover of the current file must not come after the next track
+            await asyncio.wait([check])
         url = await self.provider.mass.streams.resolve_stream_url(self.protocol_id, media)
+        media = self._with_title_to_show(media)
         didl_metadata = create_didl_metadata(
             media, url, self.mass.streams.stream_url_serves_as_file(url)
         )
         title = media.title or media.uri
         try:
             await self.device.async_set_next_transport_uri(url, title, didl_metadata)
-        except UpnpError:
-            self.logger.error(
-                "Enqueuing the next track failed for player %s - "
-                "the player probably doesn't support this. "
-                "Enable 'flow mode' for this player.",
+        except UpnpError as err:
+            self.logger.warning(
+                "%s did not accept the next track (%s), it is started when the current track ends",
                 self.display_name,
+                err,
             )
 
     @catch_request_errors
@@ -355,12 +460,11 @@ class DLNAPlayer(PlayerProtocol):
 
         if self.device.can_pause:
             await self.device.async_pause()
-            return
-
         # Some devices expose Pause but report stale CurrentTransportActions.
         # Force-call Pause when action exists; otherwise fallback to Stop.
-        if not await self._force_avt_action("Pause"):
+        elif not await self._force_avt_action("Pause"):
             await self._force_avt_action("Stop")
+        self._schedule_state_refresh()
 
     @catch_request_errors
     async def next_track(self) -> None:
@@ -472,7 +576,24 @@ class DLNAPlayer(PlayerProtocol):
     async def on_detach(self) -> None:
         """Handle logic when the protocol is detached from its player."""
         await super().on_detach()
+        self._cancel_file_start_check()
         await self._device_disconnect()
+
+    def _with_title_to_show(self, media: PlayerMedia) -> PlayerMedia:
+        """
+        Return the media with the title the device gets to show.
+
+        :param media: The media to hand to the device.
+        """
+        if (
+            not media.title
+            or self.flow_mode
+            or not self.get_config_value(CONF_FULL_TRACK_INFO_IN_TITLE, return_type=bool)
+        ):
+            return media
+        return replace(
+            media, title=" - ".join(filter(None, (media.title, media.artist, media.album)))
+        )
 
     async def _device_connect(self) -> None:
         """Connect DLNA/DMR Device."""
@@ -510,15 +631,8 @@ class DLNAPlayer(PlayerProtocol):
                 model=self.device.model_name,
                 manufacturer=self.device.manufacturer,
             )
-            # Add UDN (protocol_id) as UUID identifier for matching with other protocols
-            # Strip the "uuid:" prefix if present for proper matching
-            uuid_value = self.protocol_id
-            if uuid_value.lower().startswith("uuid:"):
-                uuid_value = uuid_value[5:]
-            # the UDN of a Sonos renderer is the UUID of its Sonos player plus "_MR"
-            self._attr_device_info.add_identifier(
-                IdentifierType.UUID, uuid_value.removesuffix("_MR")
-            )
+            for identifier_type, value in udn_identifiers(self.protocol_id):
+                self._attr_device_info.add_identifier(identifier_type, value)
             # MAC address is NOT extracted from UUID because the last 12 chars
             # of UPnP UUIDs are unreliable — many devices put random/model
             # values there, not the real hardware MAC. Instead, the player
@@ -545,6 +659,10 @@ class DLNAPlayer(PlayerProtocol):
             # Indicates a failure to resubscribe, check if device is still available
             self.force_poll = True
             return
+        if any(state_variable.name == "SinkProtocolInfo" for state_variable in state_variables):
+            self.logger.debug(
+                "%s lists these formats: %s", self.display_name, ", ".join(self.listed_formats)
+            )
         poll_first = False
         if service.service_id == "urn:upnp-org:serviceId:AVTransport":
             current_uri = self._attr_current_media.uri if self._attr_current_media else ""
@@ -608,11 +726,12 @@ class DLNAPlayer(PlayerProtocol):
         # Passive speakers (like stereo pair satellites) don't have play capability
         if self.device.has_play_media:
             supported_features.add(PlayerFeature.PLAY_MEDIA)
-            # there is no way to check if a dlna player support enqueuing
-            # so we simply assume it does and if it doesn't
-            # you'll find out at playback time and we log a warning
-            supported_features.add(PlayerFeature.ENQUEUE)
-            supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
+            # a renderer without the action to set its next track plays a queue in flow mode
+            # by default. One that lists it may still refuse it or stop at the end of a track:
+            # the queue then starts the next track on it (see end_of_item_advance_delay)
+            if self.device.has_next_transport_uri:
+                supported_features.add(PlayerFeature.ENQUEUE)
+                supported_features.add(PlayerFeature.GAPLESS_PLAYBACK)
 
         if self.device.has_volume_level:
             supported_features.add(PlayerFeature.VOLUME_SET)
@@ -643,6 +762,14 @@ class DLNAPlayer(PlayerProtocol):
             "RaumfeldGenerator" in service.service_type
             for service in self.device.profile_device.root_device.all_services
         )
+
+    def _runs_linkplay_firmware(self) -> bool:
+        """Check if the renderer runs LinkPlay firmware (e.g. WiiM or Audio Pro)."""
+        if not self.device:
+            return False
+        manufacturer = (self.device.manufacturer or "").lower()
+        # WiiM and most other LinkPlay based devices report "Linkplay Technology Inc."
+        return "linkplay" in manufacturer or "audio pro" in manufacturer
 
     async def _is_sonos_passive_speaker(self) -> bool:
         """
@@ -745,6 +872,9 @@ class DLNAPlayer(PlayerProtocol):
             and position_updated_at.timestamp() < self._position_valid_from
         ):
             media_position = None
+        if (check := self._file_start_check) is not None and not check.done():
+            # a device can report a new file at an old seek target until its start is checked
+            media_position = None
         if media_position is not None and not self._position_moved:
             # some renderers (e.g. LinkPlay) keep reporting 00:00:00 while they play, which
             # would restart the elapsed time at every resume: until the position has moved
@@ -806,6 +936,20 @@ class DLNAPlayer(PlayerProtocol):
 
         return PlaybackState.IDLE
 
+    def _playback_state_to_show(self, reported: PlaybackState) -> PlaybackState:
+        """
+        Return the playback state of the player, which plays while its device starts new media.
+
+        :param reported: The playback state the device reports.
+        """
+        if reported != PlaybackState.IDLE:
+            # a device that did not get the play command yet may report that it loads the media
+            if self._start_expected_until != math.inf:
+                self._start_expected_until = 0.0
+        elif time.time() < self._start_expected_until:
+            return PlaybackState.PLAYING
+        return reported
+
     async def _poll_volume_state(self) -> None:
         """
         Poll the device for current volume/mute state and update player.
@@ -828,8 +972,8 @@ class DLNAPlayer(PlayerProtocol):
         await self._update_player()
 
     def _schedule_state_refresh(self) -> None:
-        """Read the transport state back shortly after a skip or seek."""
-        # many devices send no event for these, which would leave the old track and
+        """Read the transport state back shortly after a transport command."""
+        # many devices send no event for these, which would leave the old state, track and
         # position on display until the next regular poll
         for index, delay in enumerate(COMMAND_REFRESH_DELAYS):
             self.mass.call_later(
@@ -884,3 +1028,81 @@ class DLNAPlayer(PlayerProtocol):
             return False
         await action.async_call(InstanceID=0)
         return True
+
+    async def _clear_next_media(self) -> None:
+        """Take back the next track the renderer was handed."""
+        assert self.device is not None  # for type checking
+        if not self.device.has_next_transport_uri:
+            return
+        try:
+            await self.device.async_set_next_transport_uri("", "", "")
+        except UpnpError as err:
+            self.logger.debug("%s did not clear its next track: %s", self.display_name, err)
+
+    async def _check_file_start(self, url: str, title: str, metadata: str, sent_at: float) -> None:
+        """
+        Hand a LinkPlay device its file again when it does not load it at its first byte.
+
+        :param url: The URL of the file the device was handed.
+        :param title: The title the file was handed with.
+        :param metadata: The DIDL-Lite metadata the file was handed with.
+        :param sent_at: The time the file was handed over.
+        """
+        position = await self._read_file_start(url, sent_at)
+        if position is None or (device := self.device) is None:
+            return
+        # The firmware loads a new file where an earlier seek on the device went, and drops
+        # it when that is past its end. It does so once, so a second handover starts right.
+        self.logger.debug(
+            "%s loads its new file at %s s, handing it over again", self.display_name, position
+        )
+        # the position read so far is that of the first handover
+        self._first_position = None
+        self._position_moved = False
+        self._position_valid_from = time.time()
+        self._attr_elapsed_time = 0
+        self._attr_elapsed_time_last_updated = time.time()
+        try:
+            await device.async_set_transport_uri(url, title, metadata)
+            await device.async_wait_for_can_play(10)
+            await device.async_play()
+        except UpnpError as err:
+            self.logger.warning("%s did not take its file again: %s", self.display_name, err)
+        self.update_state()
+
+    async def _read_file_start(self, url: str, sent_at: float) -> int | None:
+        """
+        Read where a device starts a file until it plays it.
+
+        :param url: The URL of the file the device was handed.
+        :param sent_at: The time the file was handed over.
+        :return: The position the device loads the file at, None when it starts at the beginning
+            or no longer has the file.
+        """
+        while (device := self.device) is not None:
+            try:
+                await device._async_poll_state_variables(
+                    "AVT", ["GetTransportInfo", "GetPositionInfo"], InstanceID=0
+                )
+            except UpnpError as err:
+                self.logger.debug("%s did not report its position: %s", self.display_name, err)
+                return None
+            if device.current_track_uri != url:
+                return None
+            position = device.media_position
+            # a file the device has yet to load is reported as being at its end
+            if position is not None and position != device.media_duration:
+                if position > time.time() - sent_at:
+                    return position
+                if device.transport_state == TransportState.PLAYING:
+                    return None
+            if time.time() - sent_at > FILE_START_CHECK_TIMEOUT:
+                return None
+            await asyncio.sleep(FILE_START_CHECK_INTERVAL)
+        return None
+
+    def _cancel_file_start_check(self) -> None:
+        """Call off the check of where a LinkPlay device starts its file."""
+        if (check := self._file_start_check) is not None:
+            self._file_start_check = None
+            check.cancel()

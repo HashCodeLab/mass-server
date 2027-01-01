@@ -27,6 +27,7 @@ from music_assistant.constants import (
 from music_assistant.controllers.players.protocol_linking import PLAYER_ID_PREFIX
 from music_assistant.models.player import Player
 from music_assistant.models.player_provider import PlayerProvider
+from music_assistant.providers.universal_group.constants import UGP_STREAM_CODECS
 from music_assistant.providers.universal_group.player import UniversalGroupPlayer
 from music_assistant.providers.universal_group.ugp_stream import UGPStream
 from tests.scenarios.harness import Scenario
@@ -111,11 +112,37 @@ async def test_a_new_group_gets_a_player_of_its_own(scenario: Scenario) -> None:
         members
     )
     assert group.static_group_members == members
-    # the stream of the group is served under the id of its protocol
+    # the stream of the group is served under the id of its protocol, in every codec
     assert _routes(scenario) == {
-        f"/ugp/{protocol.protocol_id}.flac",
-        f"/ugp/{protocol.protocol_id}.mp3",
+        f"/ugp/{protocol.protocol_id}.{codec.value}" for codec in UGP_STREAM_CODECS
     }
+
+
+async def test_create_group_filters_grouping_locked_members(scenario: Scenario) -> None:
+    """Creating a universal group drops members whose own protocol locks grouping."""
+    await scenario.mass.config._create_provider_instance("universal_group", {})
+    sonos = await scenario.add_provider("sonos")
+    normal = sonos.protocol("normal_speaker", "Normal Speaker")
+    locked = sonos.protocol("locked_station", "Locked Station")
+    await scenario.register(normal)
+    await scenario.register(locked)
+    normal_id = scenario.player_of(normal)
+    locked_id = scenario.player_of(locked)
+    assert normal_id is not None
+    assert locked_id is not None
+
+    with patch.object(
+        type(locked),
+        "grouping_locked",
+        new=property(lambda self: self is locked),
+    ):
+        group = await _create_group(scenario, [normal_id, locked_id])
+
+    protocol = _group_protocol(scenario, group.player_id)
+    assert scenario.mass.config.get_protocol_value(protocol.protocol_id, CONF_GROUP_MEMBERS) == [
+        normal_id
+    ]
+    assert group.static_group_members == [normal_id]
 
 
 async def test_a_new_group_is_announced_with_its_members(scenario: Scenario) -> None:
@@ -129,7 +156,7 @@ async def test_a_new_group_is_announced_with_its_members(scenario: Scenario) -> 
         if event == EventType.PLAYER_ADDED and isinstance(data, Player):
             announced.append(
                 (
-                    list(data.static_group_members),
+                    list(data.group_members),
                     PlayerFeature.SET_MEMBERS in data.supported_features,
                 )
             )
@@ -198,9 +225,9 @@ async def test_a_group_stored_after_another_one_comes_back_when_enabled(
     assert _group_protocol(scenario, first.player_id) is first_protocol
     second_protocol = _group_protocol(scenario, second.player_id)
     assert _routes(scenario) == {
-        f"/ugp/{protocol_id}.{extension}"
+        f"/ugp/{protocol_id}.{codec.value}"
         for protocol_id in (first_protocol.protocol_id, second_protocol.protocol_id)
-        for extension in ("flac", "mp3")
+        for codec in UGP_STREAM_CODECS
     }
 
 
@@ -257,7 +284,7 @@ def _member_media(scenario: Scenario, group: Player, member_id: str) -> PlayerMe
         uri=f"{base_url}?player_id={member_id}",
         media_type=MediaType.FLOW_STREAM,
         title=group.name,
-        source_id=group.player_id,
+        source_id=scenario.mass.player_queues.queue_id_for(group.player_id),
         queue_session_id="session_a",
         custom_data={"ugp_player_id": group.player_id},
     )
@@ -285,14 +312,21 @@ async def test_a_member_gets_the_stream_of_a_group_with_a_minted_id(scenario: Sc
 
     assert raw is stream.subscribe_raw.return_value
     assert converted is stream.get_stream.return_value
-    stream.get_stream.assert_called_once_with(output_format=other_format)
+    # the stream knows its subscriber by the name and the id of the member
+    stream.subscribe_raw.assert_called_once_with("Player A", members[0])
+    stream.get_stream.assert_called_once_with(
+        output_format=other_format, member="Player A", player_id=members[0]
+    )
 
 
 async def test_the_queue_of_a_group_is_no_stream_it_shares(scenario: Scenario) -> None:
     """The group fetching the stream of its own queue does not get its own shared stream."""
     group = await _create_group(scenario, await _members(scenario))
     stream = _group_protocol(scenario, group.player_id).stream = _live_stream()
-    media = PlayerMedia(uri="http://radio.local/stream.mp3", source_id=group.player_id)
+    media = PlayerMedia(
+        uri="http://radio.local/stream.mp3",
+        source_id=scenario.mass.player_queues.queue_id_for(group.player_id),
+    )
 
     with patch(
         "music_assistant.controllers.streams.controller.get_ffmpeg_stream",

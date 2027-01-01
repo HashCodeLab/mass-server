@@ -6,7 +6,9 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from zeroconf._cache import DNSCache
 
+from music_assistant.providers.airplay.helpers import ReceiverInfo
 from music_assistant.providers.airplay.provider import AirPlayProvider
 from tests.scenarios.harness import Scenario
 
@@ -30,12 +32,18 @@ async def scenario(tmp_path: pathlib.Path) -> AsyncGenerator[Scenario]:
             AsyncMock(return_value=None),
         ),
         patch(
-            "music_assistant.providers.airplay.provider.probe_audio_formats",
-            AsyncMock(return_value=0),
+            "music_assistant.controllers.discovery.controller.DiscoveryController"
+            ".async_confirm_mdns_service",
+            AsyncMock(return_value=False),
+        ),
+        patch(
+            "music_assistant.providers.airplay.player.probe_receiver_info",
+            AsyncMock(return_value=ReceiverInfo()),
         ),
     ):
         try:
             await scenario.start()
+            scenario.mass.discovery.aiozc.zeroconf.cache = DNSCache()
             yield scenario
         finally:
             await scenario.close()

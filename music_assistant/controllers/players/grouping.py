@@ -20,7 +20,11 @@ from music_assistant_models.errors import (
     UnsupportedFeaturedException,
 )
 
-from music_assistant.constants import CONF_PLAYERS, CONF_PREFERRED_OUTPUT_PROTOCOL
+from music_assistant.constants import (
+    CONF_PLAYERS,
+    CONF_PREFERRED_OUTPUT_PROTOCOL,
+    OUTPUT_PROTOCOL_NATIVE,
+)
 from music_assistant.controllers.players.grouping_plan import (
     Detach,
     Failure,
@@ -35,6 +39,7 @@ from music_assistant.controllers.players.grouping_plan import (
     MemberChange,
     MemberLists,
     Note,
+    OldProtocol,
     OutputView,
     PlayerView,
     PrepareForPlayback,
@@ -158,7 +163,7 @@ async def route_group_change(players: _PlayerControllerBase, change: GroupChange
     return plan.passed_on
 
 
-async def _join(run: _GroupRun, join: Join, *, new_content: bool) -> None:  # noqa: PLR0915
+async def _join(run: _GroupRun, join: Join, *, new_content: bool) -> None:
     """
     Join and drop the members of a leader on the protocols that carry them.
 
@@ -216,32 +221,10 @@ async def _join(run: _GroupRun, join: Join, *, new_content: bool) -> None:  # no
                 if handover.handing_over:
                     await run.protocol(own_id).stop()
                 rules = run.read()
+            if leg.left is not None:
+                rules = await _release_old_protocol(run, rules, leg.left)
     if leg is not None and handover is not None and handover.handing_over:
-        old = rules.old_protocol(
-            rules.held_player(target_id), handover.previous_output, leg.protocol_id
-        )
-        removed: list[str] = []
-        if old is not None:
-            run.hold(old.protocol_id)
-            # Stop the specific protocol itself, bypassing group/sync redirect and queue
-            # redirect logic. A stopped protocol keeps its group, which would win the output
-            # selection of the resume over the protocol that takes over, so its members are
-            # removed from it next, as they were before its stop.
-            await run.protocol(old.protocol_id).stop()
-            rules = run.read()
-            if removed := rules.removal(old.protocol_id, [member for member, _ in old.members]):
-                await run.protocol(old.protocol_id).set_members(
-                    player_ids_to_add=None, player_ids_to_remove=removed
-                )
-                rules = run.read()
-        run.clear_outputs(rules.leaving_outputs(removed))
-        old_players = [player_id for _, player_id in old.members] if old is not None else []
-        if handover.was_playing:
-            await players.cmd_resume(target_id)
-        if old_players:
-            await players._handle_set_members(run.player(target_id), player_ids_to_add=old_players)
-        if handover.was_playing or old_players:
-            rules = run.read()
+        rules = await _hand_over_old_protocol(run, rules, target_id, leg.protocol_id, handover)
     native = rules.native_leg(rules.held_player(target_id), lists.native_add, lists.native_remove)
     if native is not None:
         await run.protocol(native.protocol_id).set_members(
@@ -259,9 +242,56 @@ async def _join(run: _GroupRun, join: Join, *, new_content: bool) -> None:  # no
             run.clear_outputs([target_id])
 
 
+async def _hand_over_old_protocol(
+    run: _GroupRun, rules: GroupRules, target_id: str, protocol_id: str, handover: Handover
+) -> GroupRules:
+    """Stop the leader's old protocol, resume and regroup its members; return the latest rules."""
+    players = run.players
+    old = rules.old_protocol(rules.held_player(target_id), handover.previous_output, protocol_id)
+    removed: list[str] = []
+    if old is not None:
+        run.hold(old.protocol_id)
+        # Stop the specific protocol itself, bypassing group/sync redirect and queue
+        # redirect logic. A stopped protocol keeps its group, which would win the output
+        # selection of the resume over the protocol that takes over, so its members are
+        # removed from it next, as they were before its stop.
+        await run.protocol(old.protocol_id).stop()
+        rules = run.read()
+        if removed := rules.removal(old.protocol_id, [member for member, _ in old.members]):
+            await run.protocol(old.protocol_id).set_members(
+                player_ids_to_add=None, player_ids_to_remove=removed
+            )
+            rules = run.read()
+    run.clear_outputs(rules.leaving_outputs(removed))
+    old_players = [player_id for _, player_id in old.members] if old is not None else []
+    if handover.was_playing:
+        # resumed by the server itself, so it takes no other player's stream
+        with players.without_member_power_on():
+            await players.cmd_resume(target_id)
+    if old_players:
+        await players._handle_set_members(run.player(target_id), player_ids_to_add=old_players)
+    if handover.was_playing or old_players:
+        rules = run.read()
+    return rules
+
+
+async def _release_old_protocol(run: _GroupRun, rules: GroupRules, old: OldProtocol) -> GroupRules:
+    """Let the protocol an idle leader left release its members; return the latest rules."""
+    run.hold(old.protocol_id)
+    # A group left on the old protocol would win the output selection of the leader's next
+    # start over the protocol that carries the group.
+    if released := rules.removal(old.protocol_id, [member for member, _ in old.members]):
+        await run.protocol(old.protocol_id).set_members(
+            player_ids_to_add=None, player_ids_to_remove=released
+        )
+        rules = run.read()
+        run.clear_outputs(rules.leaving_outputs(released))
+    return rules
+
+
 async def _regroup(run: _GroupRun, regroup: Regroup) -> None:
     """
-    Take a group off a protocol none of its members needs anymore, and join it afresh.
+    Take a group off a protocol it would not form on now, and join it afresh.
 
     :param run: The run of the change.
     :param regroup: The regroup.
@@ -548,9 +578,9 @@ def _player_view(players: _PlayerControllerBase, player: Player) -> PlayerView:
     own = player.own_protocol
     return PlayerView(
         player_id=player.player_id,
+        own_queue_id=players.mass.player_queues.queue_id_for(player.player_id),
         name=player.name,
         type=player.type,
-        listed=state.available and state.enabled,
         iterated=state.available and state.enabled and player.initialized.is_set(),
         available_for_playback=player.available_for_playback,
         powered=state.powered,
@@ -562,7 +592,7 @@ def _player_view(players: _PlayerControllerBase, player: Player) -> PlayerView:
         group_members=tuple(state.group_members),
         static_group_members=tuple(state.static_group_members),
         can_group_with=frozenset(state.can_group_with),
-        playback_owner=players._resolve_playback_owner(player).player_id,
+        playback_owner=players.get_playback_owner(player).player_id,
         own_protocol=own.protocol_id if own is not None else None,
         audio_protocols=tuple(protocol.protocol_id for protocol in player.audio_protocols),
         outputs=tuple(_output_view(player, output) for output in player.output_protocols),
@@ -582,7 +612,7 @@ def _output_view(player: Player, output: OutputProtocol) -> OutputView:
     :param player: The player.
     :param output: One of its outputs.
     """
-    if output.output_protocol_id == "native":
+    if output.output_protocol_id == OUTPUT_PROTOCOL_NATIVE:
         protocol_id = own.protocol_id if (own := player.own_protocol) is not None else None
     else:
         protocol_id = (

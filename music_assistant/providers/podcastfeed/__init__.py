@@ -9,6 +9,7 @@ multiple instances with each one feed must exist.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, Any
 
@@ -32,7 +33,8 @@ from music_assistant_models.media_items import (
 )
 from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.controllers.cache import use_cache
+from music_assistant.constants import CONF_PASSWORD, CONF_USERNAME
+from music_assistant.controllers.cache import BYPASS_CACHE, use_cache
 from music_assistant.helpers.podcast_parsers import (
     enrich_episode_chapters,
     get_cached_podcast,
@@ -44,6 +46,10 @@ from music_assistant.helpers.podcast_parsers import (
     refresh_cached_podcast,
 )
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.providers.podcastfeed.helpers import (
+    build_feed_authorization,
+    resolve_login_protected_stream_url,
+)
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ConfigEntry, ProviderConfig
@@ -70,6 +76,10 @@ async def setup(
 class PodcastMusicprovider(MusicProvider):
     """Podcast RSS Feed Music Provider."""
 
+    browse_group_translation_key = "rss_podcasts"
+    # Authorization header value for a feed behind a login
+    feed_authorization: str | None = None
+
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         """Return Config entries to configure this provider."""
         return ()
@@ -85,6 +95,13 @@ class PodcastMusicprovider(MusicProvider):
             raise MediaNotFoundError("The specified feed url cannot be used.")
 
         self.podcast_id = create_safe_string(self.feed_url.replace("http", ""))
+
+        username = self.get_setup_value(CONF_USERNAME)
+        password = self.get_setup_value(CONF_PASSWORD)
+        self.feed_authorization = build_feed_authorization(
+            str(username) if username else None,
+            str(password) if password else None,
+        )
 
         try:
             self.parsed_podcast: dict[str, Any] = await self._cache_get_podcast()
@@ -111,6 +128,10 @@ class PodcastMusicprovider(MusicProvider):
         """Return a (default) instance name postfix for this provider instance."""
         return self.parsed_podcast.get("title")
 
+    def get_browse_root_item(self) -> Podcast:
+        """Open the podcast directly from its Browse entry."""
+        return self._parse_podcast()
+
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """Retrieve library/subscribed podcasts from the provider."""
         """
@@ -118,20 +139,18 @@ class PodcastMusicprovider(MusicProvider):
         only one podcast.
         """
         # on sync we renew
-        assert self.feed_url is not None
-        self.parsed_podcast = await refresh_cached_podcast(
-            mass=self.mass,
-            provider_instance_id=self.instance_id,
-            feed_url=self.feed_url,
-        )
-        yield await self._parse_podcast()
+        await self._refresh_feed()
+        yield self._parse_podcast()
 
     @use_cache(3600 * 24 * 7)  # Cache for 7 days
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """Get full artist details by id."""
         if prov_podcast_id != self.podcast_id:
             raise MediaNotFoundError(f"Podcast id not in provider: {prov_podcast_id}")
-        return await self._parse_podcast()
+        if BYPASS_CACHE.get():
+            # a refresh of the podcast also lists the episodes the feed gained since the sync
+            await self._refresh_feed()
+        return self._parse_podcast()
 
     @use_cache(3600)  # Cache for 1 hour
     async def get_podcast_episode(self, prov_episode_id: str) -> PodcastEpisode:
@@ -156,6 +175,8 @@ class PodcastMusicprovider(MusicProvider):
         """List all episodes for the podcast."""
         if prov_podcast_id != self.podcast_id:
             raise MediaNotFoundError(f"Podcast id not in provider: {prov_podcast_id}")
+        if BYPASS_CACHE.get():
+            await self._refresh_feed()
         # yield newest-first like the other providers, so callers after the latest episode
         # only have to take the first one
         episodes: list[dict[str, Any]] = self.parsed_podcast["episodes"]
@@ -165,6 +186,9 @@ class PodcastMusicprovider(MusicProvider):
         for position, episode in zip(positions, episodes, strict=True):
             if mass_episode := self._parse_episode(episode, position):
                 yield mass_episode
+            # a feed can hold thousands of episodes and a caller that collects them all never
+            # suspends on its own
+            await asyncio.sleep(0)
 
     async def get_podcast_episode_transcript(
         self, prov_episode_id: str
@@ -186,6 +210,7 @@ class PodcastMusicprovider(MusicProvider):
                 stream_url = get_stream_url_from_episode(episode=episode)
                 if stream_url is None:
                     raise MediaNotFoundError(f"Episode {item_id} has no playable stream")
+                stream_path, extra_input_args = await self._get_stream_source(stream_url)
                 return StreamDetails(
                     provider=self.instance_id,
                     item_id=item_id,
@@ -194,7 +219,8 @@ class PodcastMusicprovider(MusicProvider):
                     ),
                     media_type=MediaType.PODCAST_EPISODE,
                     stream_type=StreamType.HTTP,
-                    path=stream_url,
+                    path=stream_path,
+                    extra_input_args=extra_input_args,
                     can_seek=True,
                     allow_seek=True,
                 )
@@ -226,7 +252,7 @@ class PodcastMusicprovider(MusicProvider):
 
             raise MediaNotFoundError(f"Episode image not found: {path}")
 
-    async def _parse_podcast(self) -> Podcast:
+    def _parse_podcast(self) -> Podcast:
         """Parse podcast information from podcast feed."""
         assert self.feed_url is not None
         return parse_podcast(
@@ -270,4 +296,34 @@ class PodcastMusicprovider(MusicProvider):
             mass=self.mass,
             provider_instance_id=self.instance_id,
             feed_url=self.feed_url,
+            authorization=self.feed_authorization,
         )
+
+    async def _refresh_feed(self) -> None:
+        """Retrieve the feed again and serve the podcast and its episodes from it."""
+        assert self.feed_url is not None
+        self.parsed_podcast = await refresh_cached_podcast(
+            mass=self.mass,
+            provider_instance_id=self.instance_id,
+            feed_url=self.feed_url,
+            authorization=self.feed_authorization,
+        )
+
+    async def _get_stream_source(self, stream_url: str) -> tuple[str, list[str]]:
+        """
+        Return the url to stream an episode from and the ffmpeg input args it needs.
+
+        :param stream_url: The episode's enclosure url.
+        """
+        if self.feed_authorization is None:
+            return stream_url, []
+        assert self.feed_url is not None
+        stream_path, send_login = await resolve_login_protected_stream_url(
+            session=self.mass.http_session,
+            url=stream_url,
+            feed_url=self.feed_url,
+            authorization=self.feed_authorization,
+        )
+        if not send_login:
+            return stream_path, []
+        return stream_path, ["-headers", f"Authorization: {self.feed_authorization}\r\n"]

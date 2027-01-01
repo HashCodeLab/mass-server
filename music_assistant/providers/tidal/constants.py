@@ -39,10 +39,15 @@ CONF_REFRESH_TOKEN = "refresh_token"  # noqa: S105 - config key
 CONF_USER_ID = "user_id"
 CONF_EXPIRY_TIME = "expiry_time"
 CONF_QUALITY = "quality"
+CONF_DOLBY_ATMOS = "dolby_atmos"
+# setup data: the Dolby Atmos setting that the cached items and supplied loudness were made with
+CONF_DOLBY_ATMOS_APPLIED = "dolby_atmos_applied"
 
 # Cache keys
 CACHE_CATEGORY_RECOMMENDATIONS: Final[int] = 1
 CACHE_CATEGORY_ISRC_MAP: Final[int] = 2
+CACHE_CATEGORY_COLLECTION_ORIGINAL_ID: Final[int] = 3
+TRACK_REDIRECT_EXPIRATION: Final[int] = 86400 * 90
 
 # Max items fetched for one page module (feed modules embed only the first page)
 MAX_PAGE_MODULE_ITEMS: Final[int] = 50
@@ -54,3 +59,8 @@ FAVORITE_TRACKS_PLAYLIST_ID: Final[str] = "favorite_tracks"
 MEDIA_TAG_HIRES_LOSSLESS: Final[str] = "HIRES_LOSSLESS"
 BIT_DEPTH_HIRES: Final[int] = 24
 BIT_DEPTH_LOSSLESS: Final[int] = 16
+
+# Tidal mediaTags values that mark a lossless release; v1 has two spellings of the hi-res one
+LOSSLESS_MEDIA_TAGS: Final[frozenset[str]] = frozenset(
+    {"LOSSLESS", MEDIA_TAG_HIRES_LOSSLESS, "HI_RES_LOSSLESS"}
+)

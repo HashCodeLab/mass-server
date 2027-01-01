@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, Mock, patch
+import asyncio
+from contextlib import nullcontext
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 from music_assistant_models.enums import ExternalID
@@ -92,6 +94,7 @@ async def test_link_of_an_item_removed_from_the_library_is_skipped(
     """An item removed from the library while it is linked through MusicBrainz is skipped."""
     artist = await _add_artist(mass)
     musicbrainz = Mock()
+    musicbrainz.aggregate_answer = Mock(return_value=nullcontext())
     musicbrainz.get_artist_details = AsyncMock(
         return_value=MusicBrainzArtist(id=ARTIST_MBID, name=artist.name, sort_name=artist.name)
     )
@@ -102,7 +105,9 @@ async def test_link_of_an_item_removed_from_the_library_is_skipped(
 
     with (
         patch.object(mass.metadata, "logger") as logger,
-        patch.object(mass.metadata, "_musicbrainz_provider", return_value=musicbrainz),
+        patch.object(
+            type(mass.metadata), "musicbrainz", new_callable=PropertyMock, return_value=musicbrainz
+        ),
         patch.object(
             mass.music.artists, "link_musicbrainz_mappings", side_effect=_removed_meanwhile
         ),
@@ -128,3 +133,15 @@ async def test_update_still_fails_on_a_missing_item_while_the_item_exists(
         pytest.raises(MediaNotFoundError),
     ):
         await mass.metadata.update_metadata(artist, force_refresh=True)
+
+
+async def test_updates_follow_each_other_without_a_wait(mass: MusicAssistant) -> None:
+    """A second update starts right after the first, the providers pace their own lookups."""
+    artist = await _add_artist(mass)
+
+    with patch.object(mass.metadata, "_update_artist_metadata", AsyncMock()) as update:
+        async with asyncio.timeout(2):
+            await mass.metadata.update_metadata(artist)
+            await mass.metadata.update_metadata(artist)
+
+    assert update.await_count == 2

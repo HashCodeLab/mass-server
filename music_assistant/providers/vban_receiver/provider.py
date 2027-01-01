@@ -16,7 +16,6 @@ from music_assistant_models.streamdetails import StreamDetails, StreamMetadata
 
 from music_assistant.constants import (
     CONF_ALLOW_AUDIO_ANALYSIS,
-    CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_ENTRY_WARN_PREVIEW,
     VERBOSE_LOG_LEVEL,
@@ -67,7 +66,6 @@ class VBANReceiverProvider(PluginProvider):
         super().__init__(mass, manifest, config, SUPPORTED_FEATURES)
         # Setup values fall back to legacy option values for existing instances.
         self._bind_port: int = cast("int", self.get_setup_value(CONF_BIND_PORT) or DEFAULT_UDP_PORT)
-        self._bind_ip: str = cast("str", self.get_setup_value(CONF_BIND_IP) or "0.0.0.0")  # noqa: S104 - user-configurable bind address
         self._sender_host: str = cast("str", self.get_setup_value(CONF_SENDER_HOST) or "127.0.0.1")
         self._vban_stream_name: str = cast(
             "str", self.get_setup_value(CONF_VBAN_STREAM_NAME) or "Network AUX"
@@ -195,8 +193,9 @@ class VBANReceiverProvider(PluginProvider):
                 self._vban_stream_name, back_pressure_strategy=self._vban_queue_strategy
             )
 
+            # the sender can be on any network, and only its packets are accepted
             self._udp_socket_fut = await self._vban_receiver.listen(
-                address=self._bind_ip, port=self._bind_port, controller=self
+                port=self._bind_port, controller=self
             )
         except (OSError, ValueError) as err:
             raise SetupFailedError(f"Failed to start VBAN receiver plugin: {err}") from err
@@ -234,11 +233,9 @@ class VBANReceiverProvider(PluginProvider):
         """
         Return StreamDetails for streaming the VBAN PCM audio to a queue.
 
-        Side-effect-free: ownership is claimed in on_source_selected (which the
-        streams controller fires before this method on the actual stream
-        request). Keeping this idempotent means preload paths like
-        player_queues._load_item can fetch streamdetails without claiming the
-        source and blocking a subsequent cross-queue handoff.
+        Side-effect-free: ownership is claimed in on_source_selected, which the
+        streams controller fires before this method on every stream request;
+        this method runs once per session.
         """
         if item_id != AUDIO_SOURCE_ID:
             raise MediaNotFoundError(f"Unknown AudioSource: {item_id}")
@@ -360,11 +357,10 @@ class VBANReceiverProvider(PluginProvider):
         """Claim the source for this queue and let any prior stream wind down."""
         if source_id != AUDIO_SOURCE_ID:
             return
-        # Claim ownership for this queue. The lock lives here (not in
-        # get_stream_details) so preload paths can fetch streamdetails without
-        # accidentally blocking a subsequent cross-queue handoff at the actual
-        # stream request. There is no cmd_stop on a previous player like the
-        # Spotify Connect / AirPlay / Yandex receivers do: VBAN is a purely
+        # Claim ownership for this player. The lock lives here (not in
+        # get_stream_details) because this hook runs for every stream request,
+        # get_stream_details only once per session. There is no cmd_stop on a
+        # previous player like the Spotify Connect / AirPlay / Yandex receivers do: VBAN is a purely
         # passive UDP receiver with no concept of an "active player" — the
         # previous queue's get_audio_stream loop notices the queue change on
         # its 1s timeout and exits cleanly on its own.

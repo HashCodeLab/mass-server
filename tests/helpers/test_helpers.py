@@ -28,12 +28,18 @@ from music_assistant.helpers.webserver import Webserver, redact_sensitive_header
 
 
 def test_redact_sensitive_headers() -> None:
-    """Credential-bearing request headers are redacted without hiding diagnostics."""
+    """Request headers that can be private are redacted without hiding diagnostics."""
     headers = {
         "Accept": "application/json",
         "Authorization": "Bearer secret-token",
         "aUtHoRiZaTiOn-Extra": "secret-extra",
         "PROXY-AUTHORIZATION": "Basic secret-proxy",
+        "Host": "music.alice.example",
+        "X-Forwarded-Host": "music.alice.example",
+        "X-Remote-User-Display-Name": "Alice",
+        "Cookie": "session=secret-cookie",
+        "User-Agent": "Test/1.0",
+        "transferMode.dlna.org": "Streaming",
     }
 
     assert redact_sensitive_headers(headers) == {
@@ -41,6 +47,12 @@ def test_redact_sensitive_headers() -> None:
         "Authorization": "<redacted>",
         "aUtHoRiZaTiOn-Extra": "<redacted>",
         "PROXY-AUTHORIZATION": "<redacted>",
+        "Host": "<redacted>",
+        "X-Forwarded-Host": "<redacted>",
+        "X-Remote-User-Display-Name": "<redacted>",
+        "Cookie": "<redacted>",
+        "User-Agent": "Test/1.0",
+        "transferMode.dlna.org": "Streaming",
     }
     assert "secret-token" not in str(redact_sensitive_headers(headers))
     assert "secret-proxy" not in str(redact_sensitive_headers(headers))
@@ -153,6 +165,23 @@ def test_version_extract_sequential_passes(test_str: str, expected: tuple[str, s
     assert util.parse_title_and_version(test_str) == expected
 
 
+@pytest.mark.parametrize(
+    ("test_str", "expected"),
+    [
+        (
+            "Puccini: Tosca (1964 - London) - Callas Live Remastered",
+            ("Puccini: Tosca (1964 - London)", "Callas Live Remastered"),
+        ),
+        ("Track [A - B] - Live", ("Track [A - B]", "Live")),
+    ],
+)
+def test_version_extract_ignores_hyphen_inside_brackets(
+    test_str: str, expected: tuple[str, str]
+) -> None:
+    """A " - " inside brackets does not start the version."""
+    assert util.parse_title_and_version(test_str) == expected
+
+
 def test_with_handling_in_titles() -> None:
     """Test 'with' handling - preserved in title, stripped as featuring credit."""
     # 'with you' (preserved as title word)
@@ -261,6 +290,28 @@ def test_bare_credit_marker_without_leading_title_is_not_stripped() -> None:
         "Featuring Bob",
         strip_for_search=True,
     ) == ("Featuring Bob", "")
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [
+        ("Thank God It's Christmas - Non-Album Single", "Thank God It's Christmas"),
+        ("Song - Mono Version", "Song"),
+        ("Song - 2011 Remaster", "Song"),
+        ("Song - Mixed by DJ X", "Song"),
+        # a hyphen inside a word is no separator, even before a version word
+        ("Italo-Disco Nights", "Italo-Disco Nights"),
+        ("X-Mas Time", "X-Mas Time"),
+        # an earlier " - " part without a version word stays in the title
+        ("Tosca - Act 1 - Live", "Tosca - Act 1"),
+        # a featuring credit only counts right after the separator
+        ("Song - Part 2 feat. Alice", "Song - Part 2"),
+        ("Suite - Light as a Feather", "Suite - Light as a Feather"),
+    ],
+)
+def test_hyphen_version_suffix_stripped_for_search(title: str, expected: str) -> None:
+    """A " - " suffix that names a version is stripped for search; hyphenated words stay."""
+    assert util.parse_title_and_version(title, strip_for_search=True) == (expected, "")
 
 
 async def test_uri_parsing() -> None:
@@ -451,6 +502,44 @@ def test_get_primary_ip_address_from_zeroconf_no_addresses() -> None:
     mock_info = _mock_service_info([], [])
     assert util.get_primary_ip_address_from_zeroconf(mock_info) is None
     assert util.get_primary_ip_address_from_zeroconf(mock_info, prefer_ipv6=True) is None
+
+
+def test_get_ip_addresses_from_zeroconf_keeps_the_record_order_per_version() -> None:
+    """All usable addresses come back, the preferred version first, each in the record's order."""
+    mock_info = _mock_service_info(
+        ["192.168.1.11", "127.0.0.1", "192.168.1.3", "169.254.1.1", "0.0.0.0"],
+        ["fe80::1", "fd00::2", "::1", "fd00::1", "::"],
+    )
+
+    assert util.get_ip_addresses_from_zeroconf(mock_info) == [
+        "192.168.1.11",
+        "192.168.1.3",
+        "fd00::2",
+        "fd00::1",
+    ]
+    assert util.get_ip_addresses_from_zeroconf(mock_info, prefer_ipv6=True) == [
+        "fd00::2",
+        "fd00::1",
+        "192.168.1.11",
+        "192.168.1.3",
+    ]
+
+
+def test_get_ip_addresses_from_zeroconf_no_addresses() -> None:
+    """A record without usable addresses gives an empty list."""
+    mock_info = _mock_service_info(["127.0.0.1"], ["fe80::1"])
+    assert util.get_ip_addresses_from_zeroconf(mock_info) == []
+
+
+def test_get_primary_ip_address_from_zeroconf_is_the_first_address() -> None:
+    """The primary address is the first of all usable addresses, not the lowest one."""
+    mock_info = _mock_service_info(["192.168.1.11", "192.168.1.3"], ["fd00::2", "fd00::1"])
+
+    for prefer_ipv6 in (False, True):
+        addresses = util.get_ip_addresses_from_zeroconf(mock_info, prefer_ipv6=prefer_ipv6)
+        primary = util.get_primary_ip_address_from_zeroconf(mock_info, prefer_ipv6=prefer_ipv6)
+        assert primary == addresses[0]
+    assert util.get_primary_ip_address_from_zeroconf(mock_info) == "192.168.1.11"
 
 
 def _make_mock_adapter(
@@ -786,7 +875,7 @@ async def test_verify_cpu_supports_ml_inference_x86(
 
 
 async def test_verify_cpu_supports_ml_inference_arm() -> None:
-    """ARM machines pass without spawning the probe (QNNPACK backend works there)."""
+    """ARM machines pass without spawning the x86 AVX2 probe."""
     with (
         patch("music_assistant.helpers.util.platform.machine", return_value="aarch64"),
         patch("music_assistant.helpers.util._run_ml_inference_probe", AsyncMock()) as probe,

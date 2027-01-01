@@ -7,7 +7,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from music_assistant_models.enums import ContentType, ExternalID
+from music_assistant_models.enums import ContentType, ExternalID, SpatialFormat
 from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 from music_assistant_models.media_items import Album, Artist, AudioFormat, Track
 from music_assistant_models.streamdetails import StreamDetails
@@ -427,6 +427,28 @@ class TestParseCueTracks:
             await provider._cue.parse_tracks(cue_item)
 
     @pytest.mark.asyncio
+    async def test_tracks_carry_the_spatial_format_of_the_audio_file(self, tmp_path: Path) -> None:
+        """The tracks of a CUE sheet have the spatial format of the file they are cut from."""
+        (tmp_path / "album.flac").write_bytes(b"")
+        cue_item = _make_cue_item(tmp_path, SAMPLE_CUE)
+        provider = _make_provider(base_path=str(tmp_path))
+        self._wire_provider_for_parse(provider)
+        tags = _make_audio_tags()
+        tags.spatial_format = SpatialFormat.DOLBY_ATMOS
+
+        with patch(
+            "music_assistant.providers.filesystem_local.async_parse_tags",
+            AsyncMock(return_value=tags),
+        ):
+            tracks = await provider._cue.parse_tracks(cue_item)
+
+        assert [
+            mapping.audio_format.spatial_format
+            for track in tracks
+            for mapping in track.provider_mappings
+        ] == [SpatialFormat.DOLBY_ATMOS] * 3
+
+    @pytest.mark.asyncio
     async def test_builds_tracks_with_cue_metadata(self, tmp_path: Path) -> None:
         """Builds tracks with cue metadata."""
         # CUE with 3 tracks, audio file exists, audio tags have a different album/artist
@@ -537,9 +559,9 @@ class TestParseCueTracks:
         # Track 1: 00:00:00 to 04:10:40 = ~250.53s
         # Track 2: 04:10:40 to 07:58:05 = ~227.4s
         # Track 3: 07:58:05 to 900 = ~421.93s
-        assert tracks[0].duration == round(4 * 60 + 10 + 40 / 75)
-        assert tracks[1].duration == round((7 * 60 + 58 + 5 / 75) - (4 * 60 + 10 + 40 / 75))
-        assert tracks[2].duration == round(900.0 - (7 * 60 + 58 + 5 / 75))
+        assert tracks[0].duration == 4 * 60 + 10 + 40 / 75
+        assert tracks[1].duration == (7 * 60 + 58 + 5 / 75) - (4 * 60 + 10 + 40 / 75)
+        assert tracks[2].duration == 900.0 - (7 * 60 + 58 + 5 / 75)
 
     @pytest.mark.asyncio
     async def test_honors_disc_number_tag(self, tmp_path: Path) -> None:

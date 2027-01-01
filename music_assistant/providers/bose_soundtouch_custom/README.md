@@ -58,8 +58,8 @@ handed to it, so another source only ends that playback after a grace period. A 
 stream does not resume reliably, so `stops_on_pause` is set while Music Assistant plays: the
 controller stops the speaker and restarts the stream at the position on resume.
 
-There is no enqueue on the DLNA renderer: enable flow mode in the player settings for gapless
-playback. The default playback quality is mp3, which the renderer plays most reliably.
+There is no enqueue on the DLNA renderer, so a queue plays as one continuous stream (gapless) by
+default; the playback method in the player settings also offers track by track. The default playback quality is mp3, which the renderer plays most reliably.
 
 Every source the speaker lists (`GetSourceList`) is in the source list, whatever its status: the
 inputs of a home theater speaker (HDMI, optical, ...) report `UNAVAILABLE` while nothing is

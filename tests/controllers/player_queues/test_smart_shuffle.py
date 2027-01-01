@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from music_assistant_models.enums import MediaType
@@ -11,7 +11,6 @@ from music_assistant_models.media_items import ItemMapping, ProviderMapping, Tra
 from music_assistant_models.queue_item import QueueItem
 from music_assistant_models.unique_list import UniqueList
 
-from music_assistant.constants import CONF_VALUE_DISABLED, CONF_VALUE_ENABLED
 from music_assistant.controllers.music.recency import RecencySnapshot, RecencyWindows
 from music_assistant.controllers.player_queues.constants import SMART_FADE_ORDERING_BATCH
 from music_assistant.controllers.player_queues.smart_shuffle import (
@@ -175,39 +174,19 @@ def test_deterministic_under_seed() -> None:
     assert first == second
 
 
-def test_smart_fade_ordering_activation_gate() -> None:
-    """The option and active Smart Crossfade are both required."""
-    queues = MagicMock()
-    smart_shuffle = SmartShuffle(queues)
-    queue = MagicMock(queue_id="q1", smart_fades_active=True)
-
-    queues.mass.config.get_effective_player_queue_config_value.return_value = CONF_VALUE_ENABLED
-    assert smart_shuffle.is_smart_fade_ordering_enabled(queue) is True
-
-    queue.smart_fades_active = False
-    assert smart_shuffle.is_smart_fade_ordering_enabled(queue) is False
-
-    queue.smart_fades_active = True
-    queues.mass.config.get_effective_player_queue_config_value.return_value = CONF_VALUE_DISABLED
-    assert smart_shuffle.is_smart_fade_ordering_enabled(queue) is False
-
-
 @pytest.mark.asyncio
 async def test_smart_fade_ordering_runs_inside_smart_shuffle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SmartShuffle.arrange owns the Smart Fades ordering step."""
+    """SmartShuffle.arrange owns the Smart Fades ordering step while Smart crossfade is active."""
     queues = MagicMock()
     smart_shuffle = SmartShuffle(queues)
-    queue = MagicMock(queue_id="q1")
+    queue = MagicMock(queue_id="q1", smart_fades_active=True)
     items = [_item("a"), _item("b")]
     preceding = _item("anchor")
 
     queues.queue_data.return_value.userid = None
     queues.mass.music.recency.snapshot = AsyncMock(return_value=_snapshot())
-    smart_shuffle.is_smart_fade_ordering_enabled = Mock(  # type: ignore[method-assign]
-        return_value=True
-    )
     arrange_for_fades = AsyncMock(return_value=list(items))
     monkeypatch.setattr(
         "music_assistant.controllers.player_queues.smart_shuffle._arrange_for_smart_fades",
@@ -221,6 +200,36 @@ async def test_smart_fade_ordering_runs_inside_smart_shuffle(
     call = arrange_for_fades.await_args
     assert call is not None
     assert call.kwargs["preceding_item"] is preceding
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("smart_fades_active", "plans_fades"),
+    [(False, True), (True, False)],
+    ids=["standard crossfade", "nothing planned"],
+)
+async def test_smart_shuffle_without_planned_fades_orders_nothing_for_smart_fades(
+    monkeypatch: pytest.MonkeyPatch, smart_fades_active: bool, plans_fades: bool
+) -> None:
+    """Without Smart crossfade that plans transitions, arrange keeps its regular order."""
+    queues = MagicMock()
+    smart_shuffle = SmartShuffle(queues)
+    queue = MagicMock(queue_id="q1", smart_fades_active=smart_fades_active)
+    queues.mass.streams.plans_smart_fades = lambda queue_id: plans_fades or queue_id != "q1"
+    items = [_item("a"), _item("b")]
+
+    queues.queue_data.return_value.userid = None
+    queues.mass.music.recency.snapshot = AsyncMock(return_value=_snapshot())
+    arrange_for_fades = AsyncMock(return_value=list(items))
+    monkeypatch.setattr(
+        "music_assistant.controllers.player_queues.smart_shuffle._arrange_for_smart_fades",
+        arrange_for_fades,
+    )
+
+    result = await smart_shuffle.arrange(queue, items)
+
+    arrange_for_fades.assert_not_awaited()
+    assert sorted(_ids(result)) == sorted(_ids(items))
 
 
 @pytest.mark.asyncio

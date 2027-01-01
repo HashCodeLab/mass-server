@@ -246,9 +246,8 @@ class TestStandardCrossFadeBuild:
         """
         A non-integer clamped overlap keeps the filter's sample count aligned to the buffer.
 
-        Regression for the silent "FFmpeg produced no output" fallback: a fractional
-        effective crossfade made the byte slice a fraction of a sample shorter than the
-        ``d=`` the filter requested, so ffmpeg's acrossfade emitted nothing.
+        A byte slice a fraction of a sample shorter than the ``d=`` the filter requests
+        makes ffmpeg's acrossfade emit nothing, which silently fails the crossfade.
         """
         frame_size = (PCM.bit_depth // 8) * PCM.channels
         # ~6.3333s of audible fade-out: a real PCM buffer is frame-aligned, yet still not a
@@ -311,8 +310,7 @@ class TestStandardCrossFadeApplySlicing:
         apply() must feed the base mixer exactly the filter's sample count.
 
         Otherwise ffmpeg receives fewer samples than the filter was built for and the
-        overlap comes out short — the silent crossfade failure this regression guards
-        against.
+        overlap comes out short, which silently fails the crossfade.
         """
         captured: dict[str, bytes] = {}
 
@@ -468,6 +466,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=8,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(20),
             fade_in_bytes_len=_seconds(20),
         )
@@ -493,6 +492,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=fade_out_data,
             fade_in_bytes_len=_seconds(SMART_CROSSFADE_DURATION),
         )
@@ -535,6 +535,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(45),
             fade_in_bytes_len=_seconds(45),
         )
@@ -563,6 +564,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(30),
             fade_in_bytes_len=_seconds(30),
         )
@@ -586,6 +588,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(15),
             fade_in_bytes_len=_seconds(15),
         )
@@ -612,6 +615,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=fade_out_data,
             fade_in_bytes_len=_seconds(45),
         )
@@ -636,6 +640,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=fade_out_data,
             fade_in_bytes_len=_seconds(45),
         )
@@ -656,6 +661,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(45),
             fade_in_bytes_len=_seconds(45),
         )
@@ -692,6 +698,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(45),
             fade_in_bytes_len=_seconds(45),
         )
@@ -731,6 +738,7 @@ class TestMixerBuild:
                 pcm_format=PCM,
                 standard_crossfade_duration=10,
                 mode=CrossfadeMode.SMART_CROSSFADE,
+                with_analysis=True,
                 fade_out_data=b"\x00" * _seconds(45),
                 fade_in_bytes_len=_seconds(45),
             )
@@ -769,6 +777,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.SMART_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(45),
             fade_in_bytes_len=_seconds(45),
         )
@@ -792,6 +801,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=b"\x00" * _seconds(45),
             fade_in_bytes_len=_seconds(45),
         )
@@ -819,6 +829,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=fade_out_data,
             fade_in_bytes_len=_seconds(45),
         )
@@ -858,6 +869,7 @@ class TestMixerBuild:
             pcm_format=PCM,
             standard_crossfade_duration=10,
             mode=CrossfadeMode.STANDARD_CROSSFADE,
+            with_analysis=True,
             fade_out_data=fade_out_data,
             fade_in_bytes_len=_seconds(45),
         )
@@ -1171,8 +1183,7 @@ class TestStretchSavings:
         The outgoing low-shelf kill reaches full depth at or before the audible end.
 
         A-side shelves render BEFORE the rubberband stretch, so their schedules
-        live in musical input time — no rendered-time remap needed (unlike the
-        old post-stretch frequency sweeps).
+        live in musical input time and need no rendered-time remap.
         """
         fade = self._stretched_fade()
         assert fade.plan is not None

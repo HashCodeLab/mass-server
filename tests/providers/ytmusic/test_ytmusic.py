@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 from typing import Any, Self, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -17,6 +17,7 @@ from ytmusicapi.exceptions import YTMusicServerError
 
 from music_assistant.constants import CONF_USERNAME
 from music_assistant.models.music_provider import MusicProvider
+from music_assistant.models.troubleshoot import TroubleshootProblem
 from music_assistant.providers.ytmusic import (
     CONF_COOKIE,
     CONF_PO_TOKEN_SERVER_URL,
@@ -327,11 +328,22 @@ async def test_search_uses_account_only_when_enabled(
 
     if authenticated:
         assert all(
-            call == ((), {"auth": {"cookie": "abc"}, "language": "en", "user": "123"})
+            call
+            == (
+                (),
+                {
+                    "auth": {"cookie": "abc"},
+                    "language": "en",
+                    "user": "123",
+                    "requests_session": ANY,
+                },
+            )
             for call in mock_ytmusic.call_args_list
         )
     else:
-        mock_ytmusic.assert_called_once_with(language="en")
+        mock_ytmusic.assert_called_once_with(
+            auth=None, language="en", user=None, requests_session=ANY
+        )
 
 
 async def test_album_versions_with_versions(provider: YoutubeMusicProvider) -> None:
@@ -419,11 +431,40 @@ def test_parse_album_type_is_language_independent(
     assert album.album_type == album_type
 
 
+@pytest.mark.parametrize(
+    ("page_flag", "track_flags", "explicit"),
+    [
+        (False, [False, True], True),
+        (False, [False, False], False),
+        (False, None, False),
+        (True, None, True),
+    ],
+)
+def test_parse_album_is_explicit_when_a_track_is(
+    provider: YoutubeMusicProvider,
+    page_flag: bool,
+    track_flags: list[bool] | None,
+    explicit: bool,
+) -> None:
+    """An explicit album whose page carries no badge is explicit by its tracks."""
+    album_obj: dict[str, Any] = {"title": "Test", "isExplicit": page_flag}
+    if track_flags is not None:
+        album_obj["tracks"] = [{"title": "Song", "isExplicit": flag} for flag in track_flags]
+
+    assert provider._parse_album(album_obj, "MPREb_test").metadata.explicit is explicit
+
+
 def test_parse_album_with_null_artists(provider: YoutubeMusicProvider) -> None:
     """An album whose artists value is None parses without artists instead of crashing."""
     album = provider._parse_album({"title": "Test", "artists": None}, "MPREb_test")
     assert album.name == "Test"
     assert not album.artists
+
+
+def test_parse_album_year_is_int(provider: YoutubeMusicProvider) -> None:
+    """The year YouTube Music reports as a string is stored as an int."""
+    album = provider._parse_album({"title": "Test", "year": "2023"}, "MPREb_test")
+    assert album.year == 2023
 
 
 def test_parse_thumbnails_skips_zero_height(provider: YoutubeMusicProvider) -> None:
@@ -1093,7 +1134,7 @@ async def test_late_stream_does_not_overwrite_reconfigured_cookie(
 
 
 FAST_ARGS = {
-    "player_skip": ["webpage", "configs", "initial_data"],
+    "player_skip": ["webpage", "initial_data"],
     "fetch_pot": ["never"],
     "formats": ["missing_pot"],
 }
@@ -1150,6 +1191,34 @@ async def test_stream_profile_sets_youtube_extractor_args(
     assert received == [
         {"skip": ["translated_subs", "dash"], "player_client": ["web_music"], **extra_args}
     ]
+
+
+@pytest.mark.parametrize(
+    ("profile", "yt_user", "problems"),
+    [
+        ("stable", None, []),
+        (
+            "fast",
+            None,
+            [TroubleshootProblem("tracks_do_not_start", settings={CONF_STREAM_PROFILE: "stable"})],
+        ),
+        # a brand account resolves streams the stable way whatever the profile says
+        ("fast", "test-brand-user", []),
+    ],
+)
+async def test_troubleshoot_problems_offer_the_stable_profile(
+    provider: YoutubeMusicProvider,
+    profile: str,
+    yt_user: str | None,
+    problems: list[TroubleshootProblem],
+) -> None:
+    """Tracks that do not start are offered the stable profile while the fast one applies."""
+    provider._yt_user = yt_user
+    cast("MagicMock", provider.config.get_value).side_effect = lambda key: (
+        profile if key == CONF_STREAM_PROFILE else "GLOBAL"
+    )
+
+    assert await provider.get_troubleshoot_problems() == problems
 
 
 def _tracking() -> dict[str, Any]:
@@ -1393,6 +1462,28 @@ async def test_get_resume_position_from_progress(
         result = await provider.get_resume_position("pod1|v1", MediaType.PODCAST_EPISODE)
 
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    ("duration", "position_ms"), [(3600, 3_600_000), (3600.0, 3_600_000), (256.013, 256_013)]
+)
+async def test_get_resume_position_of_a_finished_episode_is_whole_milliseconds(
+    provider: YoutubeMusicProvider, duration: float, position_ms: int
+) -> None:
+    """The end of a finished episode is its duration in milliseconds, fraction included."""
+    with (
+        patch.object(
+            provider, "get_track", AsyncMock(return_value=SimpleNamespace(duration=duration))
+        ),
+        patch(
+            "music_assistant.providers.ytmusic.get_podcast_episode",
+            AsyncMock(return_value={"progressPercentage": 100}),
+        ),
+    ):
+        result = await provider.get_resume_position("pod1|v1", MediaType.PODCAST_EPISODE)
+
+    assert result == (True, position_ms, None)
+    assert type(result[1]) is int
 
 
 @pytest.mark.parametrize(

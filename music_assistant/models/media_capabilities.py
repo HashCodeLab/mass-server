@@ -12,16 +12,20 @@ carries its identity.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import logging
+import sys
+from functools import wraps
+from inspect import iscoroutinefunction, isfunction, markcoroutinefunction
+from typing import TYPE_CHECKING, Any
 
-from music_assistant_models.enums import ProviderFeature
-from music_assistant_models.errors import AudioError
+from music_assistant_models.enums import ProviderFeature, ProviderTier
+from music_assistant_models.errors import AudioError, ProviderPermissionDenied
 from music_assistant_models.media_items import SearchResults, UniqueList
 
 from .provider import Provider
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Sequence
+    from collections.abc import AsyncGenerator, Callable, Sequence
 
     from music_assistant_models.enums import MediaType, RepeatMode, SourceControl
     from music_assistant_models.media_items import (
@@ -39,6 +43,13 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.constants import PlaylistPlayableItem
+    from music_assistant.helpers.live_timing import LiveTiming
+
+LOGGER = logging.getLogger(__name__)
+
+_PROVIDER_MODULES = "music_assistant.providers."
+# the community providers whose refused request for audio is in the log
+_logged_refusals: set[str] = set()
 
 
 # payload accepted by ``on_source_control``: seek position (seconds) or volume level
@@ -242,8 +253,91 @@ class MusicDiscoveryMixin(Provider):
         return []
 
 
+def _provider_domain(module: str) -> str | None:
+    """Return the domain of the provider a module is part of, None for any other module."""
+    if not module.startswith(_PROVIDER_MODULES):
+        return None
+    return module.removeprefix(_PROVIDER_MODULES).partition(".")[0]
+
+
+def _refuse_community_caller(provider: AudioStreamMixin, caller_domain: str) -> None:
+    """
+    Raise when a community provider may not ask another provider for its audio.
+
+    :param provider: The provider that is asked for its audio.
+    :param caller_domain: The domain of the provider that asks.
+    :raises ProviderPermissionDenied: If it has to get the audio from the streams controller.
+    """
+    # a provider that a test builds on its own can lack both
+    mass, manifest = getattr(provider, "mass", None), getattr(provider, "manifest", None)
+    if mass is None or manifest is None or manifest.domain == caller_domain:
+        return
+    try:
+        caller = mass.get_provider_manifest(caller_domain)
+    except KeyError:
+        return
+    if caller.tier != ProviderTier.COMMUNITY or provider.allow_file_download:
+        return
+    msg = (
+        f"Community provider {caller.name} may not ask {manifest.name} for its audio directly: "
+        "use mass.streams.get_item_stream() instead"
+    )
+    if caller_domain not in _logged_refusals:
+        _logged_refusals.add(caller_domain)
+        LOGGER.error(msg)
+    raise ProviderPermissionDenied(msg)
+
+
+def _closed_to_community_providers(method: Callable[..., Any]) -> Callable[..., Any]:
+    """
+    Return a method of a provider that refuses the code of another, community provider.
+
+    :param method: The method, which hands out the audio of the provider.
+    """
+
+    @wraps(method)
+    def closed_method(self: AudioStreamMixin, *args: Any, **kwargs: Any) -> Any:
+        # an async function or generator is called like any other, so the frame above is
+        # the code that asks for the audio, whoever awaits or reads it later
+        caller = sys._getframe(1).f_globals.get("__name__", "")
+        if caller_domain := _provider_domain(caller):
+            _refuse_community_caller(self, caller_domain)
+        return method(self, *args, **kwargs)
+
+    return markcoroutinefunction(closed_method) if iscoroutinefunction(method) else closed_method
+
+
 class AudioStreamMixin(Provider):
-    """Methods of a provider that streams the audio of items it owns."""
+    """
+    Methods of a provider that streams the audio of items it owns.
+
+    They are for Music Assistant itself. A community provider gets the audio of an item
+    from `mass.streams.get_item_stream()`: when it asks another provider directly it is
+    refused with ProviderPermissionDenied, unless that one has `allow_file_download`.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Close the audio of a provider to the community providers that ask it directly."""
+        super().__init_subclass__(**kwargs)
+        # The audio of another provider comes from the streams controller, which keeps it at
+        # playback speed. This stops mistakes, not intent: all code runs in one process.
+        for name in ("get_stream_details", "get_audio_stream"):
+            owner = next(base for base in cls.__mro__ if name in base.__dict__)
+            # the method of another provider class is closed already, a plain mixin is not
+            if owner is not cls and issubclass(owner, AudioStreamMixin):
+                continue
+            if isfunction(method := owner.__dict__[name]):
+                setattr(cls, name, _closed_to_community_providers(method))
+
+    @property
+    def allow_file_download(self) -> bool:
+        """
+        Return True if the audio of this provider may be copied out of Music Assistant.
+
+        Only for the user's own files, which `mass.streams.get_item_download()` copies. A
+        community provider may also ask such a provider for its audio directly.
+        """
+        return False
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """
@@ -273,6 +367,10 @@ class AudioStreamMixin(Provider):
         that Music Assistant decodes. Release any per-session state in a ``try/finally``: the
         consumer closes the generator when playback ends or another queue takes over.
 
+        As the audio overlay of a queue, a sound effect has to be raw PCM. It is mixed into the
+        stream of the queue ``streamdetails.queue_id`` from its first sample on and is not
+        looped. That stream is built ahead of playback, so do not pace it.
+
         :param streamdetails: The StreamDetails previously returned by get_stream_details.
         :param seek_position: Position in seconds to start from; ignored for live sources.
         """
@@ -299,7 +397,11 @@ class AudioStreamMixin(Provider):
 
 
 class AudioSourceRefusedError(AudioError):
-    """Raised when the plugin of a live source refuses a consumer; the refusal is logged already."""
+    """
+    Raised when the plugin of a live source refuses a consumer or reports the source gone.
+
+    The refusal is logged already.
+    """
 
 
 class AudioSourceMixin(AudioStreamMixin):
@@ -316,16 +418,16 @@ class AudioSourceMixin(AudioStreamMixin):
         play_media flow.
 
         A source carries its own name, without the name of a player. One that belongs to
-        a player names it in ``owner_player_id``, and the server adds the name of that
-        player where the source is shown elsewhere.
+        a player names it in ``owner_player_id``, and clients show that player with the
+        source where it is shown elsewhere.
 
         Streaming contract for AudioSources: ``get_stream_details`` must stay side-effect-free
-        (MA also calls it from queue preload), so an exclusive source is claimed in
+        (MA calls it once per session, not per stream request), so an exclusive source is claimed in
         ``on_source_selected``, paired with ``on_source_unselected``. In the returned
         StreamDetails ``audio_format`` describes the source, ``decoded_audio_format`` the PCM
         actually delivered (set it when the provider decodes the source itself) and
         ``stream_metadata`` the initial live metadata, updated at runtime through
-        ``mass.players.update_source_metadata``. The consuming player needs a continuous byte
+        ``mass.players.audio_sources.update_metadata``. The consuming player needs a continuous byte
         flow: for ``StreamType.CUSTOM`` the server wraps ``get_audio_stream`` with a silence
         keepalive, so the provider can simply stop yielding while the upstream device is paused;
         for ``StreamType.NAMED_PIPE`` the producing process itself must keep writing silence
@@ -384,6 +486,65 @@ class AudioSourceMixin(AudioStreamMixin):
         """
         return None
 
+    async def pause_for_announcement(self, source_id: str, player_id: str) -> None:
+        """
+        Pause an upstream session that can continue when its source is selected again.
+
+        The player stops its output separately. By default a live input keeps running.
+        """
+
+    async def resume_after_announcement(self, source_id: str, player_id: str) -> bool:
+        """
+        Handle restoration of an interrupted source, including a transfer away from the player.
+
+        Return False to have the controller reselect the source instead.
+        """
+        return False
+
+    @property
+    def gives_play_times(self) -> bool:
+        """
+        Return whether the AudioSources of this provider have to be heard at set times.
+
+        Such as in step with the other speakers of the device that sends them. Players ask this
+        before they open a stream; the times of an open stream come from
+        ``get_audio_source_timing``. A source that can be heard at any time leaves this False,
+        also when it gives times to have its audio played at an even pace.
+        """
+        return False
+
+    def get_audio_source_timing(self, streamdetails: StreamDetails) -> LiveTiming | None:
+        """
+        Return the play times of a live AudioSource stream, if its source provides them.
+
+        Players that schedule audio themselves (AirPlay, Sendspin) use these instead of their
+        own timeline, so the audio plays when the source intends. Return None (the default)
+        to have the stream scheduled as it arrives.
+
+        :param streamdetails: Stream details of the active AudioSource stream.
+        """
+        return None
+
+    def on_audio_source_silence(
+        self,
+        streamdetails: StreamDetails,
+        stream: AsyncGenerator[bytes],
+        position: int,
+        frames: int,
+    ) -> None:
+        """
+        Handle silence the server inserts into a ``StreamType.CUSTOM`` AudioSource stream.
+
+        The server keeps the stream flowing with silence while the plugin yields nothing,
+        see ``get_audio_sources``. Plugins that time their stream account for it here.
+
+        :param streamdetails: Stream details of the AudioSource stream.
+        :param stream: The stream ``get_audio_stream`` returned, which the silence went into.
+            Stream details can be shared by successive streams of the same source.
+        :param position: Frames the plugin yielded before the silence.
+        :param frames: Frames of silence inserted.
+        """
+
     async def on_source_control(
         self,
         source_id: str,
@@ -401,7 +562,7 @@ class AudioSourceMixin(AudioStreamMixin):
         whatever ``can_shuffle`` / ``can_repeat`` say, because only the session
         knows whether its current content can be reordered — those flags tell
         clients what to offer, and a source declaring them is expected to report
-        the resulting state back via ``mass.players.update_source_options``.
+        the resulting state back via ``mass.players.audio_sources.update_options``.
 
         :param source_id: The AudioSource.item_id the command applies to.
         :param action: The control action to perform.
@@ -422,12 +583,10 @@ class AudioSourceMixin(AudioStreamMixin):
         React to an AudioSource being selected for playback.
 
         Providers exposing an exclusive AudioSource MUST claim ownership in this
-        hook (rather than in ``get_stream_details``). This hook fires only on
-        the actual stream request — not on queue preload — so claiming here
-        keeps the preload path side-effect-free and lets cross-queue handoffs
-        succeed (the streams controller fires this **before**
-        ``get_stream_details`` so the provider can stop the previous player and
-        replace its claim before the upcoming stream-details fetch).
+        hook (rather than in ``get_stream_details``). This hook fires on every
+        stream request of the source, ``get_stream_details`` only once per
+        session (the streams controller fires this **before** that fetch, so
+        the provider can stop the previous player and replace its claim first).
 
         ``stream_session_id`` is a fresh per-request token paired with the
         matching ``on_source_unselected`` call. Providers should store it (and
@@ -455,15 +614,15 @@ class AudioSourceMixin(AudioStreamMixin):
         stream_session_id: str,
     ) -> None:
         """
-        React to MA tearing down an AudioSource stream from this queue.
+        React to MA tearing down a stream of this AudioSource.
 
-        Fired in the ``finally`` block of the queue-item streaming handler — so
+        Fired when a stream that ``on_source_selected`` was fired for ends — so
         it runs whether the stream ended normally, the player disconnected, the
-        queue moved on, or an exception interrupted streaming. Override to
-        release any per-queue state set in ``get_stream_details`` (notably the
-        exclusive lock used to reject cross-queue claims) so the source becomes
-        available to other queues without depending on an external session
-        event.
+        source was deselected, or an exception interrupted streaming. Override
+        to release any per-player state set in ``on_source_selected`` (notably
+        the exclusive lock used to reject claims of other players) so the
+        source becomes available to other players without depending on an
+        external session event.
 
         Implementations MUST guard on ``stream_session_id`` matching the value
         last set in ``on_source_selected``. A owner_player_id-only check is not
@@ -506,8 +665,9 @@ class AudioSourceMixin(AudioStreamMixin):
         device's volume slider with MA (e.g. Spotify Connect updating the
         Spotify app's volume display, Yandex Ynison forwarding the new
         level back to the Yandex device). Fired only on the direct queue
-        owner — group volume changes fire once at the group level, not
-        per child.
+        owner — on a group with the volume of the group, also when a single
+        child changed it, never with the volume of a child. The same volume
+        can be passed more than once.
 
         :param source_id: The AudioSource.item_id currently streaming.
         :param volume: The new volume level (0-100).

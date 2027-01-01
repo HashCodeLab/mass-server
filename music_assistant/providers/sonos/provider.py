@@ -21,6 +21,7 @@ from zeroconf import ServiceStateChange
 from music_assistant.constants import (
     CONF_ENTRY_MANUAL_DISCOVERY_IPS,
     CONF_LOG_LEVEL,
+    OUTPUT_PROTOCOL_NATIVE,
     VERBOSE_LOG_LEVEL,
 )
 from music_assistant.helpers.json import SerializableType
@@ -112,8 +113,12 @@ class SonosPlayerProvider(PlayerProvider):
             "coordinators": sum(
                 player.client.player.is_coordinator for player in sonos_players if player.connected
             ),
-            "native_playback": sum(protocol == "native" for protocol in active_protocols),
-            "protocol_playback": sum(protocol != "native" for protocol in active_protocols),
+            "native_playback": sum(
+                protocol == OUTPUT_PROTOCOL_NATIVE for protocol in active_protocols
+            ),
+            "protocol_playback": sum(
+                protocol != OUTPUT_PROTOCOL_NATIVE for protocol in active_protocols
+            ),
         }
 
     async def on_mdns_service_state_change(
@@ -127,7 +132,7 @@ class SonosPlayerProvider(PlayerProvider):
         if state_change == ServiceStateChange.Removed:
             # a portable withdraws its announcement as it goes to sleep, long before the
             # websocket heartbeat notices
-            # an S1 speaker announces on the same service type, so the id can be foreign
+            # the Sonos S1 provider can hold this speaker too, so the id can be foreign
             sonos_player = self.mass.players.get_protocol(name.split("@", 1)[0])
             if isinstance(sonos_player, SonosPlayer):
                 self.mass.create_task(sonos_player.on_mdns_goodbye())

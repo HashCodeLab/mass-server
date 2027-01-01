@@ -238,7 +238,7 @@ class BridgedDevice:
         self._underlying_ids: dict[str, str] = {}
         # client id -> the protocol the Sendspin protocol of the client rides on
         self.sendspin_protocols: dict[str, str] = {}
-        sendspin = MagicMock()
+        sendspin = MagicMock(forget_bridge_receiver=AsyncMock())
         sendspin.mass = mass
         sendspin.server_api = self.server
         sendspin.instance_id = "sendspin"
@@ -576,6 +576,9 @@ class BridgedDevice:
         provider = MagicMock(mass=self.mass, domain=domain, instance_id=domain)
         provider.logger = logging.getLogger(f"test.{domain}")
         protocol = MagicMock(protocol_id=protocol_id, provider=provider, player=None)
+        # an AirPlay protocol that plays on one device, in time with its group
+        protocol.endpoints, protocol.silent_member = [protocol], None
+        protocol.sync_offset_ms = 0
         protocol.display_name = f"Den ({domain})"
         protocol._on_detach_callbacks = []
         provider.protocols = [protocol]
@@ -696,7 +699,10 @@ class BridgedDevice:
         protocol._stop_taking_volume_reports = None
         protocol.playback_session = MagicMock(close=AsyncMock())
         protocol.mass = self.mass
-        with patch.object(protocol, "_unsubscribe_client_callbacks"):
+        with (
+            patch.object(protocol, "_unsubscribe_client_callbacks"),
+            patch.object(protocol, "refresh_group_name"),
+        ):
             await protocol.on_detach()
         if (player := self._player_of(rides_on)) is not None:
             # its output is unavailable already while the protocol it rides on is away

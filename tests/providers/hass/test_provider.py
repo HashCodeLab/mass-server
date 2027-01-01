@@ -17,6 +17,7 @@ from hass_client.exceptions import BaseHassClientError, FailedCommand, NotConnec
 from multidict import CIMultiDict
 from music_assistant_models.enums import EventType, ProviderFeature
 from music_assistant_models.errors import (
+    InvalidDataError,
     MusicAssistantError,
     ProviderUnavailableError,
     RateLimited,
@@ -48,6 +49,9 @@ CONTEXT_ID = "01H0640ES8JCY1NGTNW3V41T5T"
 REGISTRY_LIST_COMMAND = "config/entity_registry/list_for_display"
 REGISTRY_ENTRIES_COMMAND = "config/entity_registry/get_entries"
 DEVICE_REGISTRY_LIST = "get_device_registry"
+# only there to fail a hang fast: a full garbage collection on a busy CI runner can hold up
+# the event loop for more than a second
+HANG_TIMEOUT = 10
 
 
 def _state(entity_id: str, friendly_name: str) -> dict[str, Any]:
@@ -364,7 +368,7 @@ async def _start_provider(
     with patch("music_assistant.providers.hass.HomeAssistantClient", return_value=hass):
         provider = await setup(mass, manifest, _config(**config_values))
         assert isinstance(provider, HomeAssistantProvider)
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             await provider.handle_async_init()
     try:
         yield provider, hass
@@ -375,7 +379,7 @@ async def _start_provider(
 async def _wait_for_stored(provider: HomeAssistantProvider) -> None:
     """Wait until the background store of the device listing has landed in the cache."""
     cache = cast("_Cache", provider.mass.cache)
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(HANG_TIMEOUT):
         while not cache.entries:
             await asyncio.sleep(0)
 
@@ -391,7 +395,7 @@ def _hold_back_registry_fetch(hass: _HomeAssistantClient) -> asyncio.Future[None
 
 async def _wait_for_registry_fetch(hass: _HomeAssistantClient) -> None:
     """Wait until the held back registry listing is in flight."""
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(HANG_TIMEOUT):
         await hass.registry_started.wait()
 
 
@@ -416,7 +420,7 @@ async def _fire_registry_update(
     with patch("music_assistant.providers.hass.ENGINE_REFRESH_DEBOUNCE", 0):
         hass.fire_event("entity_registry_updated", _registry_event(entity_id, action))
         assert provider._engine_refresh_task is not None
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             await provider._engine_refresh_task
 
 
@@ -464,7 +468,7 @@ async def test_feature_resolution_failure_cleans_up_connection() -> None:
         assert isinstance(provider, HomeAssistantProvider)
 
         with pytest.raises(SetupFailedError, match="Unable to load Home Assistant states"):
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(HANG_TIMEOUT):
                 await provider.handle_async_init()
 
     assert hass.listener_started.is_set()
@@ -498,7 +502,7 @@ async def test_listener_failure_does_not_mask_feature_resolution_failure() -> No
         assert isinstance(provider, HomeAssistantProvider)
 
         with pytest.raises(SetupFailedError, match="Unable to load Home Assistant states"):
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(HANG_TIMEOUT):
                 await provider.handle_async_init()
 
     assert hass.disconnected
@@ -521,7 +525,7 @@ async def test_listener_exit_terminates_pending_feature_resolution() -> None:
         assert isinstance(provider, HomeAssistantProvider)
 
         with pytest.raises(SetupFailedError, match="listener stopped during startup"):
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(HANG_TIMEOUT):
                 await provider.handle_async_init()
 
     assert hass.listener_started.is_set()
@@ -546,7 +550,7 @@ async def test_feature_resolution_timeout_cleans_up_connection() -> None:
         provider = await setup(mass, manifest, _config())
         assert isinstance(provider, HomeAssistantProvider)
         init_task = asyncio.create_task(provider.handle_async_init())
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             await hass.registry_started.wait()
 
         with pytest.raises(
@@ -574,7 +578,7 @@ async def test_feature_resolution_cancellation_cleans_up_connection() -> None:
         provider = await setup(mass, manifest, _config())
         assert isinstance(provider, HomeAssistantProvider)
         init_task = asyncio.create_task(provider.handle_async_init())
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             await hass.registry_started.wait()
         init_task.cancel()
 
@@ -615,7 +619,7 @@ async def test_lost_connection_arms_the_reconnect_under_the_load_task_id() -> No
         assert provider._listen_task is not None
 
         hass.connection_lost.set_exception(BaseHassClientError("connection lost"))
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             await provider._listen_task
 
         assert provider.available is False
@@ -632,7 +636,7 @@ async def test_unexpected_listener_error_still_arms_the_reconnect() -> None:
         assert provider._listen_task is not None
 
         hass.connection_lost.set_exception(AttributeError("unexpected"))
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             await provider._listen_task
 
         assert provider.available is False
@@ -645,7 +649,7 @@ async def test_engines_are_listed_for_every_feature_entity() -> None:
     """Expose every Home Assistant TTS and AI Task entity as an engine."""
     states = [
         _state("tts.piper", "Piper"),
-        _state("tts.cloud", "Home Assistant Cloud"),
+        _state("tts.cloud", "Home Assistant Link"),
         _state("ai_task.openai", "OpenAI"),
         _state("sensor.example", "Example"),
     ]
@@ -658,7 +662,7 @@ async def test_engines_are_listed_for_every_feature_entity() -> None:
         # listing engines is a hot path for consumers: it must not touch Home Assistant
         assert hass.calls == calls_before
         assert [(engine.id, engine.name) for engine in tts_engines] == [
-            ("tts.cloud", "Home Assistant Cloud (tts.cloud)"),
+            ("tts.cloud", "Home Assistant Link (tts.cloud)"),
             ("tts.piper", "Piper (tts.piper)"),
         ]
         assert [(engine.id, engine.name) for engine in ai_engines] == [
@@ -708,6 +712,15 @@ async def test_ai_query_uses_the_requested_engine() -> None:
 
         service_data = hass.send_command.call_args.kwargs["service_data"]
         assert service_data["entity_id"] == "ai_task.second"
+
+
+async def test_ai_query_without_data_is_a_refused_request() -> None:
+    """An answer without data tells the query got no reply to use, not that the engine is down."""
+    async with _start_provider([_state("ai_task.first", "First")]) as (provider, hass):
+        hass.send_command = AsyncMock(return_value={"response": {"data": ""}})
+
+        with pytest.raises(InvalidDataError):
+            await provider.ai_query("What is this song?")
 
 
 async def test_ai_query_not_advertised_without_entity() -> None:
@@ -1418,6 +1431,39 @@ async def test_resolve_image_rejects_paths_outside_the_image_endpoints(path: str
         get.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("picture", "expected"),
+    [
+        ("/api/image/serve/0a1b2c/512x512", "/api/image/serve/0a1b2c/512x512"),
+        ("/local/alice.jpg", "/local/alice.jpg"),
+        ("https://example.com/alice.jpg", None),
+        ("/api/states", None),
+        (None, None),
+    ],
+)
+async def test_user_details_hold_the_picture_path_on_home_assistant(
+    picture: str | None, expected: str | None
+) -> None:
+    """
+    The picture of a user is its path on the connected Home Assistant, never another address.
+
+    :param picture: The picture of the person entity.
+    :param expected: The picture path that is returned.
+    """
+    answers: dict[str, Any] = {
+        "config/auth/list": [{"id": "ha_alice", "username": "alice", "name": "Alice"}],
+        "network/url": {"external": "https://ha.example.com", "internal": "http://ha.local:8123"},
+        "person/list": {
+            "storage": [{"user_id": "ha_alice", "name": "Alice", "picture": picture}],
+            "config": [],
+        },
+    }
+    async with _start_provider([_state("sensor.example", "Example")]) as (provider, hass):
+        hass.send_command = AsyncMock(side_effect=answers.get)
+
+        assert await provider.get_user_details("ha_alice") == ("alice", "Alice", expected)
+
+
 async def test_registry_update_refreshes_the_engines() -> None:
     """Pick up a feature entity that Home Assistant adds after startup."""
     async with _start_provider([_state("sensor.example", "Example")]) as (provider, hass):
@@ -1571,7 +1617,7 @@ async def test_engine_that_gets_its_state_while_home_assistant_starts_is_listed(
         with patch("music_assistant.providers.hass.ENGINE_REFRESH_DEBOUNCE", 0):
             hass.fire_event("core_config_updated", {})
             assert provider._engine_refresh_task is not None
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(HANG_TIMEOUT):
                 await provider._engine_refresh_task
 
         assert [engine.id for engine in await provider.get_ai_engines()] == ["ai_task.late"]
@@ -1602,7 +1648,7 @@ async def test_registry_update_of_a_feature_entity_refreshes_without_a_refetch()
                 "entity_registry_updated", _registry_event("tts.only", changes={"name": "Only"})
             )
             assert provider._engine_refresh_task is not None
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(HANG_TIMEOUT):
                 await provider._engine_refresh_task
 
         engines = await provider.get_tts_engines()
@@ -1622,7 +1668,7 @@ async def test_burst_of_registry_updates_triggers_a_single_refresh() -> None:
                     "entity_registry_updated", _registry_event(f"tts.new_{index}", "create")
                 )
             assert provider._engine_refresh_task is not None
-            async with asyncio.timeout(1):
+            async with asyncio.timeout(HANG_TIMEOUT):
                 await provider._engine_refresh_task
 
         assert hass.calls.count(REGISTRY_LIST_COMMAND) == registry_fetches + 1
@@ -1715,7 +1761,7 @@ async def test_unmirrored_change_during_the_fetch_is_still_cached() -> None:
             "entity_registry_updated", _registry_event("light.kitchen", changes={"name": "Old"})
         )
         registry_response.set_result(None)
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             await lookup
 
         assert provider._entity_registry is not None
@@ -1755,7 +1801,7 @@ async def test_concurrent_domain_lookups_share_one_registry_fetch() -> None:
         )
         await _wait_for_registry_fetch(hass)
         registry_response.set_result(None)
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             results = await lookups
 
         assert all(len(result) == 1 for result in results)
@@ -1773,7 +1819,7 @@ async def test_registry_changed_during_the_fetch_is_not_cached() -> None:
 
         hass.fire_event("entity_registry_updated", _registry_event("light.kitchen", "create"))
         registry_response.set_result(None)
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             await lookup
 
         assert provider._entity_registry is None
@@ -1900,7 +1946,7 @@ async def test_concurrent_device_lookups_do_not_fetch_per_caller() -> None:
     async with _start_provider([_state("tts.only", "Only")]) as (provider, hass):
         hass.devices = [{"id": "dev1"}]
 
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             results = await asyncio.gather(*(provider.get_device_registry() for _ in range(20)))
 
         assert all(list(result) == ["dev1"] for result in results)
@@ -2071,7 +2117,7 @@ async def test_cancelled_fetch_is_unsubscribed() -> None:
     async with _start_provider([_state("media_player.kitchen", "Kitchen")]) as (provider, hass):
         hass.deliver_initial_states = False
         fetch_task = asyncio.create_task(provider.get_states(entity_ids=["media_player.kitchen"]))
-        async with asyncio.timeout(1):
+        async with asyncio.timeout(HANG_TIMEOUT):
             await hass.subscribed.wait()
         fetch_task.cancel()
 
@@ -2266,6 +2312,24 @@ async def test_control_role_change_is_applied() -> None:
         control = (provider._player_controls or {})["media_player.kitchen"]
         assert control.supports_volume is True
         assert control.supports_power is False
+
+
+async def test_control_volume_is_rounded_to_percent() -> None:
+    """A volume that Home Assistant reports just below a whole percent keeps that percent."""
+    state = _state("media_player.kitchen", "Kitchen")
+    state["attributes"]["volume_level"] = 0.29
+    async with _start_provider([state], **{CONF_VOLUME_CONTROLS: ["media_player.kitchen"]}) as (
+        provider,
+        hass,
+    ):
+        await provider.loaded_in_mass()
+        control = (provider._player_controls or {})["media_player.kitchen"]
+        assert control.volume_level == 29
+
+        hass.push_states(
+            {"c": {"media_player.kitchen": {"+": {"a": {"volume_level": 0.03999999910593033}}}}}
+        )
+        assert control.volume_level == 4
 
 
 async def test_control_takes_over_the_name_home_assistant_reports() -> None:
